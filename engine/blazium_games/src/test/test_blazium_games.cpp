@@ -43,7 +43,7 @@ TEST(blazium_games, WebRefusesDesktopOnlyCalls) {
     input.origin = "https://game.play.blazium.online";
     input.table = "games";
     input.name = "unlock_achievement";
-    ASSERT_EQ(std::string("NOT_SUPPORTED"), client.call(input, &host).code);
+    ASSERT_TRUE(client.call(input, &host).ok);
     input.name = "init";
     ASSERT_TRUE(client.call(input, &host).ok);
 }

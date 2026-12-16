@@ -33,31 +33,31 @@ constexpr Spec kSpecs[] = {
     {"games", "refresh_session", WebPolicy::Call, "auth.getState"},
     {"games", "restore_session_from", WebPolicy::Call, "auth.getState"},
     {"games", "restore_session", WebPolicy::Call, "auth.getState"},
-    {"games", "logout", WebPolicy::Unsupported, ""},
-    {"games", "request_chat_token", WebPolicy::Unsupported, ""},
+    {"games", "logout", WebPolicy::Call, "auth.logout"},
+    {"games", "request_chat_token", WebPolicy::Call, "chat.token"},
     {"games", "merge_status", WebPolicy::Unsupported, ""},
     {"games", "sign_in_with_steam_ticket", WebPolicy::Unsupported, ""},
-    {"games", "report_bug", WebPolicy::Unsupported, ""},
-    {"games", "bug_notices", WebPolicy::Unsupported, ""},
-    {"games", "ack_bug_notices", WebPolicy::Unsupported, ""},
-    {"games", "ownership", WebPolicy::Unsupported, ""},
-    {"games", "progress", WebPolicy::Unsupported, ""},
+    {"games", "report_bug", WebPolicy::Call, "bugs.report"},
+    {"games", "bug_notices", WebPolicy::Call, "bugs.notices"},
+    {"games", "ack_bug_notices", WebPolicy::Call, "bugs.ack"},
+    {"games", "ownership", WebPolicy::Call, "player.ownership"},
+    {"games", "progress", WebPolicy::Call, "player.progress"},
     {"games", "set_presence", WebPolicy::Call, "social.setPresence"},
-    {"games", "patch_notices", WebPolicy::Unsupported, ""},
-    {"games", "ack_patch_notices", WebPolicy::Unsupported, ""},
-    {"games", "transfer_item", WebPolicy::Unsupported, ""},
+    {"games", "patch_notices", WebPolicy::Call, "patches.notices"},
+    {"games", "ack_patch_notices", WebPolicy::Call, "patches.ack"},
+    {"games", "transfer_item", WebPolicy::Call, "player.transfer"},
     {"games", "socket_item", WebPolicy::Unsupported, ""},
     {"games", "unsocket_item", WebPolicy::Unsupported, ""},
     {"games", "set_item_stats", WebPolicy::Unsupported, ""},
     {"games", "use_item", WebPolicy::Unsupported, ""},
-    {"games", "unlock_achievement", WebPolicy::Unsupported, ""},
-    {"games", "set_stat", WebPolicy::Unsupported, ""},
-    {"games", "record_event", WebPolicy::Unsupported, ""},
-    {"games", "queue_event", WebPolicy::Unsupported, ""},
-    {"games", "flush_events", WebPolicy::Unsupported, ""},
+    {"games", "unlock_achievement", WebPolicy::Call, "player.achievement"},
+    {"games", "set_stat", WebPolicy::Call, "player.stat"},
+    {"games", "record_event", WebPolicy::Call, "player.event"},
+    {"games", "queue_event", WebPolicy::Call, "player.event"},
+    {"games", "flush_events", WebPolicy::Call, "player.events"},
     {"games", "device_uid", WebPolicy::Local, ""},
-    {"games", "record_standard_events", WebPolicy::Unsupported, ""},
-    {"games", "record_standard_batch", WebPolicy::Unsupported, ""},
+    {"games", "record_standard_events", WebPolicy::Call, "player.events"},
+    {"games", "record_standard_batch", WebPolicy::Call, "player.events"},
     {"games", "apply_lobby_presence", WebPolicy::Call, "social.setPresence"},
     {"games", "server_unlock_achievement", WebPolicy::Unsupported, ""},
     {"games", "server_set_stat", WebPolicy::Unsupported, ""},
@@ -82,12 +82,12 @@ constexpr Spec kSpecs[] = {
     {"lobby", "join_lobby", WebPolicy::Token, ""},
     {"lobby", "list_lobbies", WebPolicy::Call, "lobby.config"},
     {"lobby", "subscribe_lobbies", WebPolicy::Call, "lobby.config"},
-    {"lobby", "send_action", WebPolicy::Unsupported, ""},
-    {"lobby", "start_game", WebPolicy::Unsupported, ""},
-    {"lobby", "set_ready", WebPolicy::Unsupported, ""},
-    {"lobby", "kick", WebPolicy::Unsupported, ""},
-    {"lobby", "send_chat", WebPolicy::Unsupported, ""},
-    {"lobby", "get_lobby_data", WebPolicy::Unsupported, ""},
+    {"lobby", "send_action", WebPolicy::Call, "lobby.send"},
+    {"lobby", "start_game", WebPolicy::Call, "lobby.start"},
+    {"lobby", "set_ready", WebPolicy::Call, "lobby.ready"},
+    {"lobby", "kick", WebPolicy::Call, "lobby.kick"},
+    {"lobby", "send_chat", WebPolicy::Call, "lobby.chat"},
+    {"lobby", "get_lobby_data", WebPolicy::Call, "lobby.data"},
     {"lobby", "current_lobby_id", WebPolicy::Local, ""},
     {"lobby", "my_peer_id", WebPolicy::Local, ""},
     {"lobby", "is_open", WebPolicy::Local, ""},
@@ -412,6 +412,55 @@ void Client::set_listener(std::function<void(const std::string&, const std::stri
     listener_ = std::move(listener);
 }
 
+void Client::set_socket(SocketSend socket) {
+    socket_ = std::move(socket);
+}
+
+Result Client::connect_lobby(const CallInput& in) {
+#if defined(__EMSCRIPTEN__)
+    (void)in;
+    return fail("NO_HOST", "the play page opens the lobby socket");
+#else
+    std::string lobby_id = field(in.args_json, "lobby_id");
+    if (lobby_id.empty()) {
+        lobby_id = field(in.args_json, "lobby");
+    }
+    HttpRequest admit;
+    admit.method = "POST";
+    admit.authorization = "Bearer " + connect_jwt_;
+    if (lobby_id.empty()) {
+        admit.url = "https://api.blazium.online/api/v1/private/lobbies";
+        admit.body = std::string("{\"game_uid\":\"") + connect_game_uid_ + "\"}";
+    } else {
+        admit.url = "https://api.blazium.online/api/v1/private/lobbies/" + connect_game_uid_ + "/join";
+        admit.body = std::string("{\"game_uid\":\"") + connect_game_uid_ + "\",\"lobby_id\":\"" + lobby_id + "\"}";
+    }
+    const HttpResponse admitted = send_(admit);
+    const std::string ticket = field(admitted.body, "ticket");
+    if (admitted.status < 200 || admitted.status >= 300 || ticket.empty()) {
+        return fail("request_failed", admitted.body.empty() ? "the lobby did not admit this player" : admitted.body, true);
+    }
+    const std::string admitted_id = field(admitted.body, "lobby_id");
+    if (lobby_id.empty() && !admitted_id.empty()) {
+        lobby_id = admitted_id;
+    }
+    const std::string frame = lobby_.send_op(in.name, in.args_json, in.now_ms);
+    bool sent = false;
+    if (socket_) {
+        std::string inbound;
+        const std::string auth = std::string("{\"v\":1,\"id\":\"0\",\"ts\":") + std::to_string(in.now_ms) +
+                                  ",\"layer\":\"data\",\"op\":\"auth\",\"lobby\":\"\",\"payload\":{\"ticket\":\"" + ticket +
+                                  "\",\"game_uid\":\"" + connect_game_uid_ + "\"}}";
+        sent = socket_("wss://lobby.blazium.online/", "", auth, inbound);
+        if (sent) {
+            sent = socket_("wss://lobby.blazium.online/", "", frame, inbound);
+        }
+    }
+    return ok_data(std::string("{\"ticket\":\"") + json_escape(ticket) + "\",\"lobby\":\"" + json_escape(lobby_id) +
+                   "\",\"frame\":\"" + json_escape(frame) + "\",\"socket\":" + (sent ? "true" : "false") + "}");
+#endif
+}
+
 void Client::emit(const std::string& event, const std::string& json) {
     if (listener_ && known_event(event)) {
         listener_(event, json);
@@ -494,7 +543,173 @@ Result call_native(const CallInput& in) {
     return fail("library_not_loaded", "blazium_api is not loaded");
 }
 
+bool native_library_loaded() {
+    return native_symbol("BlaziumAPI_InitFlat") != nullptr;
+}
+
 } // namespace
+
+Result Client::connect_dispatch(const CallInput& in) {
+    Result skip;
+    skip.code = "unhandled";
+#if defined(__EMSCRIPTEN__)
+    (void)in;
+    return skip;
+#else
+    const bool start = in.table == "games" && in.name == "start_login";
+    const bool cancel = in.table == "games" && in.name == "cancel_login";
+    const bool restore = in.table == "games" && (in.name == "restore_session" || in.name == "restore_session_from");
+    const bool steam = in.table == "games" && in.name == "sign_in_with_steam_ticket";
+    const bool logged = !connect_jwt_.empty();
+    if (!start && !cancel && !restore && !steam && !logged) {
+        return skip;
+    }
+    auto bearer = [&](const std::string& method, const std::string& url, const std::string& body) {
+        HttpRequest request;
+        request.method = method;
+        request.url = url;
+        request.body = body;
+        request.authorization = "Bearer " + connect_jwt_;
+        return send_(request);
+    };
+    if (start) {
+        connect_game_uid_ = field(in.args_json, "game_uid");
+        if (socket_) {
+            std::string inbound;
+            const bool opened = socket_("wss://login.blazium.online/api/v1/connect", std::string("blazium,") + connect_game_uid_, "{\"action\":\"getid\"}", inbound);
+            if (opened) {
+                const std::string jwt = field(inbound, "jwt");
+                if (!jwt.empty()) {
+                    connect_jwt_ = jwt;
+                }
+                return ok_data(inbound.empty() ? "{}" : inbound);
+            }
+        }
+        HttpRequest create;
+        create.method = "POST";
+        create.url = "https://login.blazium.online/api/v1/session";
+        create.body = std::string("{\"game_uid\":\"") + connect_game_uid_ + "\"}";
+        const HttpResponse made = send_(create);
+        if (made.status != 200) {
+            return fail("NETWORK", made.body.empty() ? "the sign-in service could not be reached" : made.body, true);
+        }
+        connect_cid_ = field(made.body, "cid");
+        connect_secret_ = field(made.body, "secret");
+        HttpRequest poll;
+        poll.method = "GET";
+        poll.url = "https://login.blazium.online/api/v1/session/" + connect_cid_ + "?wait=1&seen=waiting";
+        poll.authorization = "Bearer " + connect_secret_;
+        const HttpResponse waited = send_(poll);
+        const std::string jwt = field(waited.body, "jwt");
+        if (!jwt.empty()) {
+            connect_jwt_ = jwt;
+        }
+        return ok_data(waited.body.empty() ? made.body : waited.body);
+    }
+    if (cancel) {
+        if (!connect_cid_.empty()) {
+            HttpRequest drop;
+            drop.method = "DELETE";
+            drop.url = "https://login.blazium.online/api/v1/session/" + connect_cid_;
+            drop.authorization = "Bearer " + connect_secret_;
+            send_(drop);
+        }
+        connect_cid_.clear();
+        connect_secret_.clear();
+        return ok_data("{}");
+    }
+    if (restore) {
+        const std::string token = field(in.args_json, "token");
+        if (!token.empty()) {
+            connect_jwt_ = token;
+        }
+        return ok_data(connect_jwt_.empty() ? "{}" : std::string("{\"jwt\":\"") + connect_jwt_ + "\"}");
+    }
+    if (in.table == "games" && in.name == "export_session") {
+        return ok_data(std::string("{\"jwt\":\"") + connect_jwt_ + "\"}");
+    }
+    if (in.table == "games" && in.name == "logout") {
+        bearer("POST", "https://api.blazium.online/api/v1/private/logout", "");
+        connect_jwt_.clear();
+        return ok_data("{}");
+    }
+    if (steam) {
+        std::string game = field(in.args_json, "game_uid");
+        if (game.empty()) {
+            game = connect_game_uid_;
+        }
+        if (game.empty()) {
+            return fail("BAD_REQUEST", "game_uid is required");
+        }
+        HttpRequest request;
+        request.method = "POST";
+        request.url = "https://api.blazium.online/api/v1/steam/" + game + "/auth";
+        request.body = in.args_json;
+        const HttpResponse response = send_(request);
+        if (response.status < 200 || response.status >= 300) {
+            return fail("request_failed", response.body.empty() ? "the steam ticket was refused" : response.body);
+        }
+        const std::string jwt = field(response.body, "jwt");
+        if (!jwt.empty()) {
+            connect_jwt_ = jwt;
+        }
+        return ok_data(response.body.empty() ? "{}" : response.body);
+    }
+    const std::string api = "https://api.blazium.online/api/v1";
+    const std::string game = connect_game_uid_;
+    std::string method = "POST";
+    std::string url;
+    std::string body = in.args_json;
+    if (in.name == "request_chat_token") {
+        url = api + "/private/irc/token";
+        body = "{}";
+    } else if (in.name == "ownership") {
+        method = "GET";
+        url = api + "/private/games/" + game + "/ownership";
+        body.clear();
+    } else if (in.name == "progress") {
+        method = "GET";
+        url = api + "/private/player/progress?game_id=" + game;
+        body.clear();
+    } else if (in.name == "unlock_achievement" || in.name == "set_stat" || in.name == "record_event" || in.name == "queue_event" || in.name == "flush_events" || in.name == "record_standard_events" || in.name == "record_standard_batch") {
+        url = api + "/private/player/progress";
+    } else if (in.name == "report_bug") {
+        url = api + "/games/" + game + "/bugs";
+    } else if (in.name == "bug_notices") {
+        method = "GET";
+        url = api + "/games/" + game + "/bugs/notices";
+        body.clear();
+    } else if (in.name == "ack_bug_notices") {
+        url = api + "/games/" + game + "/bugs/notices/ack";
+    } else if (in.name == "patch_notices") {
+        method = "GET";
+        url = api + "/games/" + game + "/patch/notices";
+        body.clear();
+    } else if (in.name == "ack_patch_notices") {
+        url = api + "/games/" + game + "/patch/notices/ack";
+    } else if (in.name == "transfer_item") {
+        url = api + "/private/items/transfer";
+    } else if (in.name == "request_scoped_token") {
+        url = api + "/private/games/" + game + "/tokens";
+    } else if (in.name == "refresh_session") {
+        url = api + "/public/token/refresh";
+        body = "{}";
+    } else {
+        return skip;
+    }
+    const HttpResponse response = bearer(method, url, body);
+    if (in.name == "refresh_session") {
+        const std::string next = field(response.body, "jwt");
+        if (!next.empty()) {
+            connect_jwt_ = next;
+        }
+    }
+    if (response.status < 200 || response.status >= 300) {
+        return fail("request_failed", response.body.empty() ? "the request was refused" : response.body);
+    }
+    return ok_data(response.body.empty() ? "{}" : response.body);
+#endif
+}
 
 Result Client::call(const CallInput& in, Host* host) {
     const Spec* spec = find_spec(in.table, in.name);
@@ -580,13 +795,28 @@ Result Client::call(const CallInput& in, Host* host) {
         }
         if (in.table == "lobby" && (in.name == "send_action" || in.name == "send_chat" || in.name == "set_ready" ||
                                     in.name == "kick" || in.name == "start_game" || in.name == "get_lobby_data")) {
+            if (!native_library_loaded() && !connect_jwt_.empty()) {
+                return connect_lobby(in);
+            }
             const std::string frame = lobby_.send_op(in.name, in.args_json, in.now_ms);
             return ok_data(std::string("{\"frame\":") + "\"" + json_escape(frame) + "\"}");
+        }
+        if (!native_library_loaded()) {
+            const Result connected = connect_dispatch(in);
+            if (connected.code != "unhandled") {
+                return connected;
+            }
         }
         return call_native(in);
     }
     if (in.name == "forget_scoped_tokens" || in.name == "cancel_login") {
         tokens_.forget();
+        if (in.name == "cancel_login" && !in.web && !native_library_loaded()) {
+            const Result connected = connect_dispatch(in);
+            if (connected.code != "unhandled") {
+                return connected;
+            }
+        }
         return ok_data("{}");
     }
     if (in.name == "adopt_bridge_session") {
