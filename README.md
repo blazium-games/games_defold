@@ -12,4 +12,4 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-The engine compile that produces `dmengine` lives on the fork and needs `DM_PACKAGES_URL`. See `docs/HANDOFF.md`.
+The engine compile that produces `dmengine` lives on the fork and needs `DM_PACKAGES_URL`.

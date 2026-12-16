@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -112,8 +113,8 @@ int main() {
     expect(client.call(web, &host).ok && host.last_method == "lobby.token", "lobby.token");
     web.table = "games";
     web.name = "unlock_achievement";
-    const blazium::Result denied = client.call(web, &host);
-    expect(!denied.ok && denied.code == "NOT_SUPPORTED", "achievements are desktop only");
+    const blazium::Result achievement = client.call(web, &host);
+    expect(achievement.ok && host.last_method == "player.achievement", "achievements go through the host");
     web.name = "sign_in_with_steam_ticket";
     expect(client.call(web, &host).code == "NOT_SUPPORTED", "steam is desktop only");
     web.table = "games";
@@ -161,6 +162,83 @@ int main() {
     desktop.args_json = "{\"action_id\":\"move\"}";
     desktop.now_ms = 9;
     expect(client.call(desktop, nullptr).ok, "desktop lobby action encodes a frame");
+
+    std::string login_url;
+    blazium::Client offline([&](const blazium::HttpRequest& request) {
+        login_url = request.url;
+        blazium::HttpResponse response;
+        response.status = 200;
+        response.body = request.method == "POST"
+                            ? "{\"cid\":\"c1\",\"secret\":\"s1\",\"login_url\":\"https://login.example/c\",\"user_code\":\"ABCD\"}"
+                            : "{\"state\":\"waiting\"}";
+        return response;
+    });
+    blazium::CallInput login;
+    login.table = "games";
+    login.name = "start_login";
+    login.args_json = "{\"game_uid\":\"game-1\"}";
+    const blazium::Result started = offline.call(login, nullptr);
+    if (!login_url.empty()) {
+        expect(started.ok, "missing library starts the https sign-in");
+        expect(login_url.find("https://login.blazium.online/api/v1/session") != std::string::npos, "session url");
+    }
+
+    if (login_url.empty()) {
+        // The native library is loaded, so these calls stay on that path.
+    } else {
+    std::vector<std::string> sockets;
+    int http_calls = 0;
+    blazium::Client connected([&](const blazium::HttpRequest& request) {
+        http_calls += 1;
+        blazium::HttpResponse response;
+        response.status = 200;
+        if (request.url.find("/private/lobbies") != std::string::npos) {
+            response.body = "{\"data\":{\"ticket\":\"t1\",\"lobby_id\":\"L1\"}}";
+        } else if (request.url.find("/public/token/refresh") != std::string::npos) {
+            response.body = "{\"jwt\":\"refreshed-jwt\"}";
+        } else if (request.url.find("/steam/") != std::string::npos) {
+            response.body = "{\"jwt\":\"steam-jwt\"}";
+        } else {
+            response.status = 500;
+            response.body = request.url;
+        }
+        return response;
+    });
+    connected.set_socket([&](const std::string& url, const std::string& protocols, const std::string& outbound, std::string& inbound) {
+        sockets.push_back(url + " " + outbound);
+        if (url.find("/api/v1/connect") != std::string::npos) {
+            expect(protocols.find("blazium,game-1") != std::string::npos, "login socket protocols");
+            expect(outbound.find("getid") != std::string::npos, "login socket asks for an id");
+            inbound = "{\"action\":\"jwt\",\"jwt\":\"game-jwt\"}";
+            return true;
+        }
+        return url.find("wss://lobby.blazium.online/") != std::string::npos;
+    });
+    const blazium::Result socket_login = connected.call(login, nullptr);
+    expect(socket_login.ok, "a socket signs in without the https poll");
+    expect(http_calls == 0, "the https poll waits until the socket is unavailable");
+    expect(!sockets.empty() && sockets[0].find("wss://login.blazium.online/api/v1/connect") != std::string::npos, "login socket url");
+    blazium::CallInput action = desktop;
+    const blazium::Result sent = connected.call(action, nullptr);
+    expect(sent.ok && sent.data_json.find("\"socket\":true") != std::string::npos, "lobby action uses the socket after the jwt");
+    expect(sent.data_json.find("t1") != std::string::npos, "lobby admit ticket");
+    bool saw_lobby = false;
+    for (const std::string& line : sockets) {
+        if (line.find("wss://lobby.blazium.online/") != std::string::npos && line.find("\"op\":\"auth\"") != std::string::npos) {
+            saw_lobby = true;
+        }
+    }
+    expect(saw_lobby, "lobby socket receives the auth envelope");
+    blazium::CallInput refresh;
+    refresh.table = "games";
+    refresh.name = "refresh_session";
+    expect(connected.call(refresh, nullptr).ok, "refresh uses the private api");
+    blazium::CallInput steam;
+    steam.table = "games";
+    steam.name = "sign_in_with_steam_ticket";
+    steam.args_json = "{\"game_uid\":\"game-1\",\"ticket\":\"abc\"}";
+    expect(connected.call(steam, nullptr).data_json.find("steam-jwt") != std::string::npos, "steam ticket uses the private api");
+    }
 
     if (g_failures != 0) {
         std::cerr << g_failures << " failure(s)\n";
