@@ -56,10 +56,13 @@ struct HttpRequest {
     std::string url;
     std::string body;
     std::string idempotency_key;
+    std::string authorization;
     int attempt = 0;
 };
 
 using HttpSend = std::function<HttpResponse(const HttpRequest&)>;
+// A platform socket. Return false when this build cannot open one; the client then uses HTTPS.
+using SocketSend = std::function<bool(const std::string& url, const std::string& protocols, const std::string& outbound, std::string& inbound)>;
 
 int spec_count();
 const Spec& spec_at(int index);
@@ -143,16 +146,24 @@ public:
     TokenCache& tokens() { return tokens_; }
     LobbySession& lobby() { return lobby_; }
     void set_listener(std::function<void(const std::string&, const std::string&)> listener);
+    void set_socket(SocketSend socket);
     void emit(const std::string& event, const std::string& json);
     static bool known_event(const std::string& event);
 
 private:
+    Result connect_dispatch(const CallInput& in);
+    Result connect_lobby(const CallInput& in);
     HttpSend send_;
+    SocketSend socket_;
     TokenCache tokens_;
     LobbySession lobby_;
     std::function<void(const std::string&, const std::string&)> listener_;
     int epoch_ = 0;
     std::string device_uid_;
+    std::string connect_cid_;
+    std::string connect_secret_;
+    std::string connect_jwt_;
+    std::string connect_game_uid_;
 };
 
 const char* const* event_names();
