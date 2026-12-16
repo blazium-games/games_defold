@@ -20,6 +20,9 @@ defold_add_library(blazium_games STATIC
   "${BLAZIUM_SRC}/core/blazium_api.cpp")
 target_include_directories(blazium_games PUBLIC "${BLAZIUM_SRC}")
 defold_target_link_libraries(blazium_games "${TARGET_PLATFORM}" SCOPE PUBLIC extension script lua dlib)
+if(TARGET_PLATFORM MATCHES "linux" AND NOT TARGET_PLATFORM MATCHES "android")
+  target_link_libraries(blazium_games PUBLIC dl)
+endif()
 
 defold_add_library(blazium_games_null STATIC "${BLAZIUM_SRC}/blazium_games_null.cpp")
 target_include_directories(blazium_games_null PUBLIC "${BLAZIUM_SRC}")

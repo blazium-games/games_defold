@@ -17,7 +17,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#else
+#elif !defined(__EMSCRIPTEN__)
 #include <dlfcn.h>
 #endif
 
@@ -427,6 +427,8 @@ void* native_symbol(const char* name) {
         tried = true;
 #ifdef _WIN32
         library = reinterpret_cast<void*>(LoadLibraryA("blazium_api64.dll"));
+#elif defined(__EMSCRIPTEN__)
+        library = nullptr;
 #else
         library = dlopen("libblazium_api.so", RTLD_NOW);
 #endif
@@ -436,6 +438,8 @@ void* native_symbol(const char* name) {
     }
 #ifdef _WIN32
     return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(library), name));
+#elif defined(__EMSCRIPTEN__)
+    return nullptr;
 #else
     return dlsym(library, name);
 #endif
@@ -450,6 +454,8 @@ Result call_native(const CallInput& in) {
             checked = true;
 #ifdef _WIN32
             loaded = LoadLibraryA("blazium_api64.dll") != nullptr;
+#elif defined(__EMSCRIPTEN__)
+            loaded = false;
 #else
             loaded = dlopen("libblazium_api.so", RTLD_NOW) != nullptr;
 #endif
