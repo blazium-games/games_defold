@@ -1,0 +1,33 @@
+name: Blazium module
+
+on:
+  push:
+    branches: [blazium]
+  pull_request:
+    branches: [blazium]
+
+permissions:
+  contents: read
+
+jobs:
+  dmengine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require the Defold package mirror
+        env:
+          DM_PACKAGES_URL: ${{ secrets.DM_PACKAGES_URL }}
+        run: |
+          if [ -z "$DM_PACKAGES_URL" ]; then
+            echo "DM_PACKAGES_URL is not set. dmengine is not compiled without the package mirror."
+            echo "Bob and the Extender are not a substitute for this job."
+            exit 1
+          fi
+      - name: Build dmengine for Linux and run engine tests
+        env:
+          DM_PACKAGES_URL: ${{ secrets.DM_PACKAGES_URL }}
+        run: python3 scripts/build.py --platform x86_64-linux --skip-docs --skip-builtins build_engine
+      - name: Build dmengine for HTML5
+        env:
+          DM_PACKAGES_URL: ${{ secrets.DM_PACKAGES_URL }}
+        run: python3 scripts/build.py --platform wasm-web --skip-docs --skip-builtins --skip-tests build_engine

@@ -1,0 +1,66 @@
+// HTML5 bridge for the Blazium engine library. The play origin loads /blazium-sdk.js.
+// This file only talks to window.Blazium and POST /blazium/token.
+
+var LibraryBlaziumGames = {
+    BlaziumGames_HasHost: function () {
+        var host = (typeof window !== "undefined") ? window.Blazium : null;
+        return (host && typeof host.godotCall === "function") ? 1 : 0;
+    },
+
+    BlaziumGames_Call: function (methodPtr, paramsPtr) {
+        var host = (typeof window !== "undefined") ? window.Blazium : null;
+        var method = UTF8ToString(methodPtr);
+        var params = UTF8ToString(paramsPtr);
+        var text = "";
+        if (!host || typeof host.godotCall !== "function") {
+            text = "{\"ok\":false,\"error\":{\"code\":\"NO_HOST\",\"message\":\"window.Blazium is not available\",\"retryable\":false}}";
+        } else {
+            host.godotCall(method, params, function (json) { text = json || ""; });
+            if (!text) {
+                text = "{\"ok\":false,\"error\":{\"code\":\"TIMEOUT\",\"message\":\"the host did not answer\",\"retryable\":true}}";
+            }
+        }
+        var size = lengthBytesUTF8(text) + 1;
+        var out = _malloc(size);
+        stringToUTF8(text, out, size);
+        return out;
+    },
+
+    BlaziumGames_Token: function (urlPtr, audiencePtr) {
+        var url = UTF8ToString(urlPtr);
+        var audience = UTF8ToString(audiencePtr);
+        var text = "";
+        try {
+            var xhr = new XMLHttpRequest();
+            xhr.open("POST", url, false);
+            xhr.setRequestHeader("Content-Type", "application/json");
+            xhr.send(JSON.stringify({audience: audience}));
+            text = xhr.responseText || "";
+        } catch (err) {
+            text = "{\"ok\":false,\"error\":{\"code\":\"NETWORK\",\"message\":\"the token request failed\",\"retryable\":true}}";
+        }
+        if (text.indexOf("/blazium/token") !== -1 && text.indexOf("\"ok\"") === -1) {
+            text = "{\"ok\":false,\"error\":{\"code\":\"NETWORK\",\"message\":\"the token request failed\",\"retryable\":true}}";
+        }
+        var size = lengthBytesUTF8(text) + 1;
+        var out = _malloc(size);
+        stringToUTF8(text, out, size);
+        return out;
+    },
+
+    BlaziumGames_Listen: function (callback) {
+        var host = (typeof window !== "undefined") ? window.Blazium : null;
+        if (!host || typeof host.godotOnEvent !== "function" || !callback) {
+            return;
+        }
+        host.godotOnEvent(function (name, json) {
+            var namePtr = stringToNewUTF8(name || "");
+            var jsonPtr = stringToNewUTF8(json || "{}");
+            {{{ makeDynCall("vii", "callback") }}}(namePtr, jsonPtr);
+            _free(namePtr);
+            _free(jsonPtr);
+        });
+    }
+};
+
+mergeInto(LibraryManager.library, LibraryBlaziumGames);
