@@ -101,15 +101,26 @@ int main() {
            "queue_event keeps backward-compatible JSON string support");
     expect(sent.empty(), "queued Lua events wait for flush rather than firing immediately");
 
-    // 6. Native Lua string for set_player_group
+    // 6. Native Lua launch milestone helpers (boot_ok, first_input, quit)
+    expect(call_lua_fn(L, "games", "boot_ok", {MockLuaValue::make_num(280)})
+               .find("\"queued\":true") != std::string::npos,
+           "boot_ok accepts numeric ms from Lua");
+    expect(call_lua_fn(L, "games", "first_input", {MockLuaValue::make_num(840)})
+               .find("\"queued\":true") != std::string::npos,
+           "first_input accepts numeric ms from Lua");
+    expect(call_lua_fn(L, "games", "quit", {})
+               .find("\"queued\":true") != std::string::npos,
+           "quit queues from Lua");
+
+    // 7. Native Lua string for set_player_group
     expect(call_lua_fn(L, "games", "set_player_group", {MockLuaValue::make_str("group_alpha")})
                .find("\"group_alpha\"") != std::string::npos,
            "set_player_group accepts plain Lua string");
 
-    // 7. Flush and inspect exact JSON sent to /public/events
+    // 8. Flush and inspect exact JSON sent to /public/events
     const std::string flush_res = call_lua_fn(L, "games", "flush", {});
-    expect(flush_res.find("\"sent\":4") != std::string::npos, "flush sends all 4 queued Lua events");
-    expect(sent.size() == 1, "all 4 events delivered in one batch");
+    expect(flush_res.find("\"sent\":7") != std::string::npos, "flush sends all 7 queued Lua events");
+    expect(sent.size() == 1, "all 7 events delivered in one batch");
     if (!sent.empty()) {
         expect(sent[0].url == "https://api.blazium.online/api/v1/public/events", "batch targets /public/events");
         expect(sent[0].headers["X-App-Id"] == "11111111-1111-4111-8111-111111111111", "X-App-Id header set");
@@ -120,6 +131,9 @@ int main() {
         expect(sent[0].body.find("[\"fire\",\"raid\"]") != std::string::npos, "Lua array serialized as JSON array");
         expect(sent[0].body.find("\"item_id\":\"potion\"") != std::string::npos, "queue_event Lua table serialized");
         expect(sent[0].body.find("\"legacy_ev\"") != std::string::npos, "legacy JSON string still works");
+        expect(sent[0].body.find("\"boot_ok\"") != std::string::npos && sent[0].body.find("\"ms\":280") != std::string::npos, "Lua boot_ok serialized");
+        expect(sent[0].body.find("\"first_input\"") != std::string::npos && sent[0].body.find("\"ms\":840") != std::string::npos, "Lua first_input serialized");
+        expect(sent[0].body.find("\"quit\"") != std::string::npos, "Lua quit serialized");
     }
 
     BlaziumGames_SetRuntime(nullptr, nullptr, false);

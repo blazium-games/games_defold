@@ -398,7 +398,7 @@ int main() {
         expect(run2.call(uid_call, nullptr).data_json.find("\"install_id\":\"\"") != std::string::npos,
                "device_uid empty after consent denied");
 
-        // Web routing forwards typed analytics calls to window.Blazium.
+        // Web routing forwards typed analytics and launch calls to window.Blazium analytics.* (works signed-out without 403).
         FakeHost web_host;
         blazium::CallInput web_ev;
         web_ev.web = true;
@@ -410,10 +410,125 @@ int main() {
         web_ev.name = "queue_event";
         expect(run2.call(web_ev, &web_host).ok && web_host.last_method == "analytics.track",
                "HTML5 queue_event forwards to analytics.track");
+        web_ev.name = "record_event";
+        web_ev.args_json = "{\"name\":\"funnel_step_1\"}";
+        expect(run2.call(web_ev, &web_host).ok && web_host.last_method == "analytics.track",
+               "HTML5 record_event forwards to analytics.track");
+        web_ev.name = "record_standard_events";
+        web_ev.args_json = "{\"build_id\":\"b-web\"}";
+        expect(run2.call(web_ev, &web_host).ok && web_host.last_method == "analytics.startSession",
+               "HTML5 record_standard_events defaults to analytics.startSession (no 403 player.events)");
+        web_ev.name = "boot_ok";
+        web_ev.args_json = "{\"ms\":320}";
+        expect(run2.call(web_ev, &web_host).ok && web_host.last_method == "analytics.track",
+               "HTML5 boot_ok forwards to analytics.track");
+        web_ev.name = "first_input";
+        web_ev.args_json = "{\"ms\":950}";
+        expect(run2.call(web_ev, &web_host).ok && web_host.last_method == "analytics.track",
+               "HTML5 first_input forwards to analytics.track");
+        web_ev.name = "quit";
+        web_ev.args_json = "{}";
+        expect(run2.call(web_ev, &web_host).ok && web_host.last_method == "analytics.track",
+               "HTML5 quit forwards to analytics.track");
+        web_ev.name = "record_standard_batch";
+        web_ev.args_json = "{\"events\":[\"session_start\",{\"event\":\"boot_ok\",\"ms\":210},{\"event\":\"session_end\",\"seconds\":12},\"quit\"]}";
+        expect(run2.call(web_ev, &web_host).ok && web_host.last_method == "analytics.track",
+               "HTML5 record_standard_batch routes launch milestones via analytics.*");
         web_ev.name = "flush_events";
         expect(run2.call(web_ev, &web_host).ok && web_host.last_method == "analytics.flush",
                "HTML5 flush_events forwards to analytics.flush");
 
+        // Native standard launch lifecycle (boot_ok, first_input, session_end with seconds, quit) +
+        // two distinct players without caller IDs must never collapse into one device ("sdk"/"launcher").
+        const auto dir_a = std::filesystem::temp_directory_path() / ("blazium_defold_dev_a_" + blazium::new_random_hex32());
+        const auto dir_b = std::filesystem::temp_directory_path() / ("blazium_defold_dev_b_" + blazium::new_random_hex32());
+        std::filesystem::remove_all(dir_a, ec);
+        std::filesystem::remove_all(dir_b, ec);
+        std::vector<blazium::HttpRequest> launch_a;
+        std::vector<blazium::HttpRequest> launch_b;
+        auto ok202 = [](const blazium::HttpRequest&, std::vector<blazium::HttpRequest>& sink) {
+            return [&](const blazium::HttpRequest& req) {
+                sink.push_back(req);
+                blazium::HttpResponse r;
+                r.status = 202;
+                r.body = "{\"ok\":true,\"count\":6,\"inserted\":6,\"rejected\":[]}";
+                return r;
+            };
+        };
+        blazium::Client player_a(ok202({}, launch_a));
+        blazium::Client player_b(ok202({}, launch_b));
+        blazium::CallInput setup;
+        setup.table = "games";
+        setup.name = "configure_analytics";
+        setup.args_json = "{\"storage_dir\":\"" + dir_a.string() + "\",\"app_id\":\"11111111-1111-4111-8111-111111111111\",\"build_id\":\"defold-v1\"}";
+        setup.now_ms = 1798070400000LL;
+        player_a.call(setup, nullptr);
+        setup.args_json = "{\"storage_dir\":\"" + dir_b.string() + "\",\"app_id\":\"11111111-1111-4111-8111-111111111111\",\"build_id\":\"defold-v1\"}";
+        player_b.call(setup, nullptr);
+
+        blazium::CallInput grant;
+        grant.table = "games";
+        grant.name = "set_consent";
+        grant.args_json = "{\"analytics\":true}";
+        grant.now_ms = 1798070401000LL;
+        player_a.call(grant, nullptr);
+        player_b.call(grant, nullptr);
+
+        blazium::CallInput launch_call;
+        launch_call.table = "games";
+        launch_call.name = "record_standard_events";
+        launch_call.args_json = "{\"build_id\":\"defold-v1\",\"device_uid\":\"sdk\"}";
+        launch_call.now_ms = 1798070402000LL;
+        expect(player_a.call(launch_call, nullptr).ok, "record_standard_events queues session_start on disk");
+        expect(player_b.call(launch_call, nullptr).ok, "player B record_standard_events queues session_start");
+
+        launch_call.name = "boot_ok";
+        launch_call.args_json = "{\"ms\":410}";
+        launch_call.now_ms = 1798070403000LL;
+        expect(player_a.call(launch_call, nullptr).ok, "boot_ok queues with ms");
+
+        launch_call.name = "first_input";
+        launch_call.args_json = "{\"ms\":1250}";
+        launch_call.now_ms = 1798070404000LL;
+        expect(player_a.call(launch_call, nullptr).ok, "first_input queues with ms");
+
+        launch_call.name = "record_event";
+        launch_call.args_json = "{\"name\":\"funnel_onboarding_done\",\"fields\":{\"step\":1}}";
+        launch_call.now_ms = 1798070405000LL;
+        expect(player_a.call(launch_call, nullptr).ok, "funnel event via record_event queues on same public route");
+
+        launch_call.name = "end_session";
+        launch_call.args_json = "{\"seconds\":37,\"reason\":\"quit\"}";
+        launch_call.now_ms = 1798070439000LL;
+        expect(player_a.call(launch_call, nullptr).ok, "end_session with reason=quit queues session_end + quit");
+
+        blazium::CallInput flush_call;
+        flush_call.table = "games";
+        flush_call.name = "flush_events";
+        flush_call.now_ms = 1798070440000LL;
+        expect(player_a.call(flush_call, nullptr).ok && launch_a.size() == 1, "player A flushes launch+funnel batch to /public/events");
+        expect(player_b.call(flush_call, nullptr).ok && launch_b.size() == 1, "player B flushes launch batch to /public/events");
+
+        if (!launch_a.empty() && !launch_b.empty()) {
+            const std::string& ba = launch_a[0].body;
+            const std::string& bb = launch_b[0].body;
+            expect(launch_a[0].url == "https://api.blazium.online/api/v1/public/events", "launch batch hits /public/events");
+            expect(ba.find("\"partial\":true") != std::string::npos, "launch batch sends partial=true");
+            expect(ba.find("\"session_start\"") != std::string::npos, "launch batch includes session_start");
+            expect(ba.find("\"boot_ok\"") != std::string::npos && ba.find("\"ms\":410") != std::string::npos, "launch batch includes boot_ok with ms");
+            expect(ba.find("\"first_input\"") != std::string::npos && ba.find("\"ms\":1250") != std::string::npos, "launch batch includes first_input with ms");
+            expect(ba.find("\"funnel_onboarding_done\"") != std::string::npos, "launch batch includes funnel event on same queue");
+            expect(ba.find("\"session_end\"") != std::string::npos && ba.find("\"seconds\":37") != std::string::npos, "launch batch includes session_end with seconds");
+            expect(ba.find("\"quit\"") != std::string::npos, "launch batch includes quit");
+            expect(ba.find("\"install_id\":\"sdk\"") == std::string::npos && ba.find("\"install_id\":\"launcher\"") == std::string::npos, "no placeholder sdk/launcher device ID");
+            const std::string id_a = player_a.call(uid_call, nullptr).data_json;
+            const std::string id_b = player_b.call(uid_call, nullptr).data_json;
+            expect(id_a != id_b && !id_a.empty() && !id_b.empty(), "two SDK players without an ID get two distinct install IDs");
+            expect(ba.find("\"install_id\":") != std::string::npos && bb.find("\"install_id\":") != std::string::npos, "both players send real install IDs");
+        }
+
+        std::filesystem::remove_all(dir_a, ec);
+        std::filesystem::remove_all(dir_b, ec);
         std::filesystem::remove_all(dir, ec);
     }
 
