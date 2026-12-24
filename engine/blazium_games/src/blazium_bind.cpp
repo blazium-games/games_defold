@@ -172,14 +172,21 @@ std::string EncodeLuaArgs(lua_State* L, const char* name) {
     if (t1 == LUA_TBOOLEAN && name != 0 && std::strcmp(name, "set_consent") == 0) {
         return lua_toboolean(L, 1) ? "{\"analytics\":true}" : "{\"analytics\":false}";
     }
+    if (t1 == LUA_TNUMBER && name != 0 &&
+        (std::strcmp(name, "boot_ok") == 0 || std::strcmp(name, "first_input") == 0)) {
+        const double v = lua_tonumber(L, 1);
+        const long long ms = std::isfinite(v) ? static_cast<long long>(v) : 0;
+        return std::string("{\"ms\":") + std::to_string(ms) + "}";
+    }
     if (t1 == LUA_TSTRING) {
         size_t len = 0;
         const char* s = lua_tolstring(L, 1, &len);
         std::string text(s ? s : "", len);
         // Two-argument convenience calls: track("boss_killed", { boss = "dragon" }),
-        // queue_event("boss_killed", { ... }), screen("shop", { tab = "gems" }).
+        // queue_event("boss_killed", { ... }), record_event("boss_killed", { ... }), screen("shop", { tab = "gems" }).
         if (top >= 2 && lua_type(L, 2) == LUA_TTABLE && name != 0) {
-            if (std::strcmp(name, "track") == 0 || std::strcmp(name, "queue_event") == 0) {
+            if (std::strcmp(name, "track") == 0 || std::strcmp(name, "queue_event") == 0 ||
+                std::strcmp(name, "record_event") == 0) {
                 return std::string("{\"name\":") + EscapeJsonString(text.c_str(), text.size()) +
                        ",\"fields\":" + LuaTableToJson(L, 2, 0) + "}";
             }
@@ -197,7 +204,8 @@ std::string EncodeLuaArgs(lua_State* L, const char* name) {
             if (std::strcmp(name, "screen") == 0) {
                 return std::string("{\"screen\":") + EscapeJsonString(text.c_str(), text.size()) + "}";
             }
-            if (std::strcmp(name, "track") == 0 || std::strcmp(name, "queue_event") == 0) {
+            if (std::strcmp(name, "track") == 0 || std::strcmp(name, "queue_event") == 0 ||
+                std::strcmp(name, "record_event") == 0) {
                 return std::string("{\"name\":") + EscapeJsonString(text.c_str(), text.size()) + "}";
             }
         }
