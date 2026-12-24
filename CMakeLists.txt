@@ -12,8 +12,17 @@ target_include_directories(blazium_games_core PUBLIC
 add_executable(blazium_core_tests tests/test_core.cpp)
 target_link_libraries(blazium_core_tests PRIVATE blazium_games_core)
 
+add_executable(blazium_lua_bind_tests
+  tests/test_lua_bind.cpp
+  engine/blazium_games/src/blazium_bind.cpp)
+target_include_directories(blazium_lua_bind_tests PRIVATE
+  tests/mock_dmsdk
+  engine/blazium_games/src)
+target_link_libraries(blazium_lua_bind_tests PRIVATE blazium_games_core)
+
 enable_testing()
 add_test(NAME core COMMAND blazium_core_tests)
+add_test(NAME lua_bind COMMAND blazium_lua_bind_tests)
 
 add_test(NAME html5_origins
   COMMAND ${CMAKE_COMMAND}

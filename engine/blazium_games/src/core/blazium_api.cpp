@@ -9,7 +9,19 @@
 
 #include "blazium_api.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <random>
+#include <set>
 #include <sstream>
 
 #ifdef _WIN32
@@ -53,11 +65,37 @@ constexpr Spec kSpecs[] = {
     {"games", "unlock_achievement", WebPolicy::Call, "player.achievement"},
     {"games", "set_stat", WebPolicy::Call, "player.stat"},
     {"games", "record_event", WebPolicy::Call, "player.event"},
-    {"games", "queue_event", WebPolicy::Call, "player.event"},
-    {"games", "flush_events", WebPolicy::Call, "player.events"},
+    {"games", "queue_event", WebPolicy::Call, "analytics.track"},
+    {"games", "flush_events", WebPolicy::Call, "analytics.flush"},
     {"games", "device_uid", WebPolicy::Local, ""},
     {"games", "record_standard_events", WebPolicy::Call, "player.events"},
     {"games", "record_standard_batch", WebPolicy::Call, "player.events"},
+    {"games", "configure_analytics", WebPolicy::Call, "analytics.configure"},
+    {"games", "track", WebPolicy::Call, "analytics.track"},
+    {"games", "level_start", WebPolicy::Call, "analytics.levelStart"},
+    {"games", "level_complete", WebPolicy::Call, "analytics.levelComplete"},
+    {"games", "level_fail", WebPolicy::Call, "analytics.levelFail"},
+    {"games", "currency_earned", WebPolicy::Call, "analytics.currencyEarned"},
+    {"games", "currency_spent", WebPolicy::Call, "analytics.currencySpent"},
+    {"games", "item_acquired", WebPolicy::Call, "analytics.itemAcquired"},
+    {"games", "item_used", WebPolicy::Call, "analytics.itemUsed"},
+    {"games", "match_start", WebPolicy::Call, "analytics.matchStart"},
+    {"games", "match_end", WebPolicy::Call, "analytics.matchEnd"},
+    {"games", "tutorial_step", WebPolicy::Call, "analytics.tutorialStep"},
+    {"games", "ui_action", WebPolicy::Call, "analytics.uiAction"},
+    {"games", "purchase", WebPolicy::Call, "analytics.purchase"},
+    {"games", "ad_event", WebPolicy::Call, "analytics.adEvent"},
+    {"games", "error_event", WebPolicy::Call, "analytics.errorEvent"},
+    {"games", "screen", WebPolicy::Call, "analytics.screen"},
+    {"games", "set_global_fields", WebPolicy::Call, "analytics.setGlobalFields"},
+    {"games", "set_player_group", WebPolicy::Call, "analytics.setPlayerGroup"},
+    {"games", "start_session", WebPolicy::Call, "analytics.startSession"},
+    {"games", "end_session", WebPolicy::Call, "analytics.endSession"},
+    {"games", "set_consent", WebPolicy::Call, "analytics.setConsent"},
+    {"games", "flush", WebPolicy::Call, "analytics.flush"},
+    {"games", "reset_install_id", WebPolicy::Call, "analytics.resetInstallId"},
+    {"games", "delete_my_data", WebPolicy::Call, "analytics.deleteMyData"},
+    {"games", "analytics_state", WebPolicy::Call, "analytics.getState"},
     {"games", "apply_lobby_presence", WebPolicy::Call, "social.setPresence"},
     {"games", "server_unlock_achievement", WebPolicy::Unsupported, ""},
     {"games", "server_set_stat", WebPolicy::Unsupported, ""},
@@ -146,6 +184,12 @@ const char* kRequired[] = {
     "games.socket_item", "games.unsocket_item", "games.set_item_stats", "games.use_item",
     "games.unlock_achievement", "games.set_stat", "games.record_event", "games.queue_event",
     "games.flush_events", "games.device_uid", "games.record_standard_events", "games.record_standard_batch",
+    "games.configure_analytics", "games.track", "games.level_start", "games.level_complete", "games.level_fail",
+    "games.currency_earned", "games.currency_spent", "games.item_acquired", "games.item_used",
+    "games.match_start", "games.match_end", "games.tutorial_step", "games.ui_action",
+    "games.purchase", "games.ad_event", "games.error_event", "games.screen",
+    "games.set_global_fields", "games.set_player_group", "games.start_session", "games.end_session",
+    "games.set_consent", "games.flush", "games.reset_install_id", "games.delete_my_data", "games.analytics_state",
     "games.apply_lobby_presence", "games.server_unlock_achievement", "games.server_set_stat",
     "games.server_record_event", "games.server_progress", "games.request_scoped_token",
     "games.forget_scoped_tokens", "games.init", "games.init_server", "games.shutdown", "games.poll",
@@ -163,6 +207,11 @@ const char* kRequired[] = {
     "service.lobby_token", "service.ice_servers", "service.handle_event", "service.parse_launch_context",
     "blazium.set_listener",
 };
+
+constexpr size_t kMaxEventBytes = 4096;
+constexpr size_t kMaxBatchEvents = 100;
+constexpr size_t kMaxRequestBytes = 256 * 1024;
+constexpr size_t kMaxGlobalFields = 3;
 
 Result fail(const std::string& code, const std::string& message, bool retryable = false) {
     Result result;
@@ -183,15 +232,289 @@ Result ok_data(const std::string& data) {
 std::string json_escape(const std::string& value) {
     std::string out;
     out.reserve(value.size());
-    for (char c : value) {
+    for (unsigned char c : value) {
         switch (c) {
         case '\\': out += "\\\\"; break;
         case '"': out += "\\\""; break;
         case '\n': out += "\\n"; break;
-        default: out += c; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        case '\0': break; // Strip NUL bytes (PostgreSQL jsonb rejects NUL).
+        default:
+            if (c < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+                out += buf;
+            } else {
+                out += static_cast<char>(c);
+            }
+            break;
         }
     }
     return out;
+}
+
+std::string json_quote(const std::string& value) {
+    return std::string("\"") + json_escape(value) + "\"";
+}
+
+bool is_hex32(const std::string& value) {
+    if (value.size() != 32) {
+        return false;
+    }
+    for (char c : value) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string trim(const std::string& s) {
+    const auto first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        return "";
+    }
+    const auto last = s.find_last_not_of(" \t\r\n");
+    return s.substr(first, last - first + 1);
+}
+
+std::string to_lower(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+std::string to_upper(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+int64_t current_unix_ms(int64_t provided_ms) {
+    if (provided_ms > 0) {
+        return provided_ms;
+    }
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+const char* current_platform() {
+#if defined(__EMSCRIPTEN__)
+    return "web";
+#elif defined(_WIN32)
+    return "windows";
+#elif defined(__APPLE__)
+    return "macos";
+#elif defined(__ANDROID__)
+    return "android";
+#else
+    return "linux";
+#endif
+}
+
+// Parse top-level key -> raw JSON value pairs from a JSON object string.
+std::vector<std::pair<std::string, std::string>> parse_top_level_object(const std::string& json) {
+    std::vector<std::pair<std::string, std::string>> pairs;
+    size_t i = 0;
+    const size_t n = json.size();
+    auto skip_ws = [&]() {
+        while (i < n && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) {
+            ++i;
+        }
+    };
+    auto parse_string = [&]() -> std::string {
+        if (i >= n || json[i] != '"') {
+            return "";
+        }
+        ++i;
+        std::string out;
+        while (i < n) {
+            char c = json[i++];
+            if (c == '\\' && i < n) {
+                char e = json[i++];
+                switch (e) {
+                case '"': out += '"'; break;
+                case '\\': out += '\\'; break;
+                case '/': out += '/'; break;
+                case 'n': out += '\n'; break;
+                case 'r': out += '\r'; break;
+                case 't': out += '\t'; break;
+                default: out += e; break;
+                }
+                continue;
+            }
+            if (c == '"') {
+                break;
+            }
+            out += c;
+        }
+        return out;
+    };
+    skip_ws();
+    if (i >= n || json[i] != '{') {
+        return pairs;
+    }
+    ++i;
+    while (i < n) {
+        skip_ws();
+        if (i >= n || json[i] == '}') {
+            break;
+        }
+        if (json[i] == ',') {
+            ++i;
+            continue;
+        }
+        if (json[i] != '"') {
+            break;
+        }
+        std::string key = parse_string();
+        skip_ws();
+        if (i >= n || json[i] != ':') {
+            break;
+        }
+        ++i;
+        skip_ws();
+        if (i >= n) {
+            break;
+        }
+        const size_t start = i;
+        if (json[i] == '"') {
+            ++i;
+            while (i < n) {
+                if (json[i] == '\\' && i + 1 < n) {
+                    i += 2;
+                    continue;
+                }
+                if (json[i] == '"') {
+                    ++i;
+                    break;
+                }
+                ++i;
+            }
+        } else if (json[i] == '{' || json[i] == '[') {
+            int depth = 0;
+            bool in_str = false;
+            while (i < n) {
+                char c = json[i++];
+                if (in_str) {
+                    if (c == '\\' && i < n) {
+                        ++i;
+                    } else if (c == '"') {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                if (c == '"') {
+                    in_str = true;
+                } else if (c == '{' || c == '[') {
+                    ++depth;
+                } else if (c == '}' || c == ']') {
+                    --depth;
+                    if (depth == 0) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            while (i < n && json[i] != ',' && json[i] != '}' && json[i] != ' ' && json[i] != '\t' && json[i] != '\r' && json[i] != '\n') {
+                ++i;
+            }
+        }
+        std::string raw_val = trim(json.substr(start, i - start));
+        if (!key.empty() && !raw_val.empty()) {
+            pairs.emplace_back(std::move(key), std::move(raw_val));
+        }
+    }
+    return pairs;
+}
+
+bool json_raw_is_string(const std::string& raw) {
+    return raw.size() >= 2 && raw.front() == '"' && raw.back() == '"';
+}
+
+std::string unquote_json_string(const std::string& raw) {
+    if (!json_raw_is_string(raw)) {
+        return raw;
+    }
+    std::string out;
+    for (size_t i = 1; i + 1 < raw.size(); ++i) {
+        if (raw[i] == '\\' && i + 2 < raw.size()) {
+            char e = raw[++i];
+            switch (e) {
+            case '"': out += '"'; break;
+            case '\\': out += '\\'; break;
+            case '/': out += '/'; break;
+            case 'n': out += '\n'; break;
+            case 'r': out += '\r'; break;
+            case 't': out += '\t'; break;
+            default: out += e; break;
+            }
+            continue;
+        }
+        out += raw[i];
+    }
+    return out;
+}
+
+bool find_raw_field(const std::vector<std::pair<std::string, std::string>>& pairs, const std::string& key, std::string& out) {
+    for (const auto& kv : pairs) {
+        if (kv.first == key) {
+            out = kv.second;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string find_string_field(const std::vector<std::pair<std::string, std::string>>& pairs, const std::string& key) {
+    std::string raw;
+    if (!find_raw_field(pairs, key, raw) || raw == "null") {
+        return "";
+    }
+    return unquote_json_string(raw);
+}
+
+bool find_bool_field(const std::vector<std::pair<std::string, std::string>>& pairs, const std::string& key, bool& out) {
+    std::string raw;
+    if (!find_raw_field(pairs, key, raw)) {
+        return false;
+    }
+    if (raw == "true") {
+        out = true;
+        return true;
+    }
+    if (raw == "false") {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+bool find_double_field(const std::vector<std::pair<std::string, std::string>>& pairs, const std::string& key, double& out) {
+    std::string raw;
+    if (!find_raw_field(pairs, key, raw) || raw == "null" || json_raw_is_string(raw)) {
+        return false;
+    }
+    char* end = nullptr;
+    const double v = std::strtod(raw.c_str(), &end);
+    if (end == raw.c_str() || !std::isfinite(v)) {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+bool find_int64_field(const std::vector<std::pair<std::string, std::string>>& pairs, const std::string& key, int64_t& out) {
+    double v = 0;
+    if (!find_double_field(pairs, key, v)) {
+        return false;
+    }
+    out = static_cast<int64_t>(std::llround(v));
+    return true;
 }
 
 std::string field(const std::string& json, const std::string& key) {
@@ -228,6 +551,70 @@ std::string field(const std::string& json, const std::string& key) {
 
 bool blocked_namespace(const std::string& method) {
     return method.rfind("ads.", 0) == 0 || method.rfind("commerce.", 0) == 0 || method.rfind("ugc.", 0) == 0;
+}
+
+bool is_launch_event(const std::string& name) {
+    return name == "session_start" || name == "session_end" || name == "boot_ok" ||
+           name == "first_input" || name == "quit" || name == "crash";
+}
+
+int event_priority(const std::string& name) {
+    if (name == "session_start" || name == "session_end" || name == "purchase") {
+        return 3;
+    }
+    if (name == "level_start" || name == "level_complete" || name == "level_fail" ||
+        name == "currency_earned" || name == "currency_spent" ||
+        name == "item_acquired" || name == "item_used" ||
+        name == "match_start" || name == "match_end" ||
+        name == "tutorial_step" || name == "ad_event" || name == "error_event") {
+        return 2;
+    }
+    return 1;
+}
+
+bool is_analytics_method(const std::string& table, const std::string& name) {
+    if (table != "games") {
+        return false;
+    }
+    return name == "configure_analytics" || name == "queue_event" || name == "flush_events" ||
+           name == "flush" || name == "track" || name == "level_start" || name == "level_complete" ||
+           name == "level_fail" || name == "currency_earned" || name == "currency_spent" ||
+           name == "item_acquired" || name == "item_used" || name == "match_start" || name == "match_end" ||
+           name == "tutorial_step" || name == "ui_action" || name == "purchase" || name == "ad_event" ||
+           name == "error_event" || name == "screen" || name == "set_global_fields" ||
+           name == "set_player_group" || name == "start_session" || name == "end_session" ||
+           name == "set_consent" || name == "reset_install_id" || name == "delete_my_data" ||
+           name == "analytics_state" || name == "device_uid";
+}
+
+std::vector<int> parse_rejected_indices(const std::string& response_body) {
+    std::vector<int> indices;
+    const auto rej = response_body.find("\"rejected\"");
+    if (rej == std::string::npos) {
+        return indices;
+    }
+    size_t pos = rej;
+    while (true) {
+        pos = response_body.find("\"index\"", pos);
+        if (pos == std::string::npos) {
+            break;
+        }
+        const auto colon = response_body.find(':', pos + 7);
+        if (colon == std::string::npos) {
+            break;
+        }
+        auto num = response_body.find_first_not_of(" \t", colon + 1);
+        if (num == std::string::npos) {
+            break;
+        }
+        char* end = nullptr;
+        const long idx = std::strtol(response_body.c_str() + num, &end, 10);
+        if (end != response_body.c_str() + num && idx >= 0) {
+            indices.push_back(static_cast<int>(idx));
+        }
+        pos = num + 1;
+    }
+    return indices;
 }
 
 } // namespace
@@ -318,11 +705,32 @@ SapiAttempt sapi_attempt(int status, int attempt, int max_retries) {
     return out;
 }
 
+std::string new_random_hex32() {
+    static std::atomic<uint64_t> counter{1};
+    uint32_t words[4] = {};
+    try {
+        std::random_device rd;
+        for (int i = 0; i < 4; ++i) {
+            words[i] = rd();
+        }
+    } catch (...) {
+        const uint64_t t = static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        const uint64_t c = counter.fetch_add(1);
+        std::mt19937_64 gen(t ^ (c * 0x9e3779b97f4a7c15ULL));
+        const uint64_t a = gen();
+        const uint64_t b = gen();
+        words[0] = static_cast<uint32_t>(a >> 32);
+        words[1] = static_cast<uint32_t>(a & 0xffffffffu);
+        words[2] = static_cast<uint32_t>(b >> 32);
+        words[3] = static_cast<uint32_t>(b & 0xffffffffu);
+    }
+    char buf[33];
+    std::snprintf(buf, sizeof(buf), "%08x%08x%08x%08x", words[0], words[1], words[2], words[3]);
+    return std::string(buf, 32);
+}
+
 std::string new_idempotency_key() {
-    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-    std::ostringstream stream;
-    stream << std::hex << now;
-    return stream.str();
+    return new_random_hex32();
 }
 
 std::string encode_envelope(const Envelope& envelope) {
@@ -416,6 +824,922 @@ void Client::set_socket(SocketSend socket) {
     socket_ = std::move(socket);
 }
 
+void Client::set_storage_dir(const std::string& dir) {
+    if (storage_dir_ == dir) {
+        return;
+    }
+    storage_dir_ = dir;
+    analytics_loaded_ = false;
+    install_id_.clear();
+    device_uid_.clear();
+    queue_.clear();
+    consent_ = ConsentState::Unknown;
+    level_attempts_.clear();
+    total_playtime_seconds_ = 0;
+    session_count_ = 0;
+}
+
+std::string Client::resolved_storage_dir() const {
+    if (!storage_dir_.empty()) {
+        return storage_dir_;
+    }
+    if (const char* env_dir = std::getenv("BLAZIUM_STORAGE_DIR")) {
+        if (env_dir[0] != '\0') {
+            return std::string(env_dir);
+        }
+    }
+#ifdef _WIN32
+    if (const char* local = std::getenv("LOCALAPPDATA")) {
+        if (local[0] != '\0') {
+            return std::string(local) + "\\blazium_games";
+        }
+    }
+    if (const char* tmp = std::getenv("TEMP")) {
+        if (tmp[0] != '\0') {
+            return std::string(tmp) + "\\blazium_games";
+        }
+    }
+    return ".blazium_games";
+#else
+    if (const char* xdg = std::getenv("XDG_DATA_HOME")) {
+        if (xdg[0] != '\0') {
+            return std::string(xdg) + "/blazium_games";
+        }
+    }
+    if (const char* home = std::getenv("HOME")) {
+        if (home[0] != '\0') {
+            return std::string(home) + "/.local/share/blazium_games";
+        }
+    }
+    return "/tmp/blazium_games";
+#endif
+}
+
+std::string Client::ensure_session_id() {
+    if (!is_hex32(session_id_)) {
+        do {
+            session_id_ = new_random_hex32();
+        } while (!install_id_.empty() && session_id_ == install_id_);
+    }
+    return session_id_;
+}
+
+bool Client::consent_allows_tracking() const {
+    if (consent_ == ConsentState::Denied) {
+        return false;
+    }
+    if (require_consent_ && consent_ != ConsentState::Granted) {
+        return false;
+    }
+    return true;
+}
+
+bool Client::can_use_install_id() const {
+    return consent_ == ConsentState::Granted && is_hex32(install_id_);
+}
+
+void Client::load_state_from_disk() {
+    const std::string dir = resolved_storage_dir();
+    if (dir.empty()) {
+        return;
+    }
+    const std::filesystem::path path = std::filesystem::path(dir) / "analytics_state.json";
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        return;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string content = ss.str();
+    const auto pairs = parse_top_level_object(content);
+    const std::string saved_consent = find_string_field(pairs, "consent");
+    if (saved_consent == "granted") {
+        consent_ = ConsentState::Granted;
+    } else if (saved_consent == "denied") {
+        consent_ = ConsentState::Denied;
+    }
+    const std::string saved_id = find_string_field(pairs, "install_id");
+    if (consent_ == ConsentState::Granted && is_hex32(saved_id)) {
+        install_id_ = saved_id;
+        device_uid_ = saved_id;
+    }
+    int64_t val = 0;
+    if (find_int64_field(pairs, "total_playtime_seconds", val) && val >= 0) {
+        total_playtime_seconds_ = val;
+    }
+    if (find_int64_field(pairs, "session_count", val) && val >= 0) {
+        session_count_ = val;
+    }
+    std::string attempts_raw;
+    if (find_raw_field(pairs, "attempts", attempts_raw)) {
+        for (const auto& kv : parse_top_level_object(attempts_raw)) {
+            char* end = nullptr;
+            const long long cnt = std::strtoll(kv.second.c_str(), &end, 10);
+            if (end != kv.second.c_str() && cnt >= 0) {
+                level_attempts_[kv.first] = static_cast<int64_t>(cnt);
+            }
+        }
+    }
+}
+
+void Client::save_state_to_disk() const {
+    const std::string dir = resolved_storage_dir();
+    if (dir.empty()) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        return;
+    }
+    const std::filesystem::path target = std::filesystem::path(dir) / "analytics_state.json";
+    const std::filesystem::path temp = std::filesystem::path(dir) / "analytics_state.json.tmp";
+    std::ostringstream ss;
+    const char* consent_str = consent_ == ConsentState::Granted ? "granted" : (consent_ == ConsentState::Denied ? "denied" : "unknown");
+    ss << "{\"consent\":" << json_quote(consent_str);
+    if (consent_ == ConsentState::Granted && is_hex32(install_id_)) {
+        ss << ",\"install_id\":" << json_quote(install_id_);
+    }
+    ss << ",\"total_playtime_seconds\":" << total_playtime_seconds_;
+    ss << ",\"session_count\":" << session_count_;
+    ss << ",\"attempts\":{";
+    bool first = true;
+    for (const auto& kv : level_attempts_) {
+        if (!first) {
+            ss << ",";
+        }
+        first = false;
+        ss << json_quote(kv.first) << ":" << kv.second;
+    }
+    ss << "}}";
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            return;
+        }
+        out << ss.str();
+        out.flush();
+    }
+    std::filesystem::rename(temp, target, ec);
+    if (ec) {
+        // On Windows rename can fail if target exists; remove then rename.
+        std::error_code rm_ec;
+        std::filesystem::remove(target, rm_ec);
+        ec.clear();
+        std::filesystem::rename(temp, target, ec);
+    }
+}
+
+void Client::load_queue_from_disk(int64_t now_sec) {
+    const std::string dir = resolved_storage_dir();
+    if (dir.empty()) {
+        return;
+    }
+    const std::filesystem::path path = std::filesystem::path(dir) / "analytics_queue.jsonl";
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        return;
+    }
+    std::set<std::string> seen;
+    for (const auto& item : queue_) {
+        seen.insert(item.event_id);
+    }
+    std::string line;
+    std::vector<QueuedEvent> loaded;
+    while (std::getline(in, line)) {
+        line = trim(line);
+        if (line.empty()) {
+            continue;
+        }
+        const auto pairs = parse_top_level_object(line);
+        const std::string eid = find_string_field(pairs, "event_id");
+        const std::string ev_name = find_string_field(pairs, "event");
+        std::string payload;
+        if (eid.empty() || seen.count(eid) || !find_raw_field(pairs, "payload", payload) || payload.empty()) {
+            continue;
+        }
+        int64_t qat = now_sec;
+        find_int64_field(pairs, "queued_at", qat);
+        int64_t prio = event_priority(ev_name);
+        find_int64_field(pairs, "priority", prio);
+        QueuedEvent ev;
+        ev.event_id = eid;
+        ev.event_name = ev_name;
+        ev.queued_at_sec = qat;
+        ev.priority = static_cast<int>(prio);
+        ev.payload_json = payload;
+        seen.insert(eid);
+        loaded.push_back(std::move(ev));
+    }
+    if (!loaded.empty()) {
+        loaded.insert(loaded.end(), queue_.begin(), queue_.end());
+        queue_ = std::move(loaded);
+        prune_and_cap_queue(now_sec);
+    }
+}
+
+void Client::save_queue_to_disk() const {
+    const std::string dir = resolved_storage_dir();
+    if (dir.empty()) {
+        return;
+    }
+    std::error_code ec;
+    const std::filesystem::path target = std::filesystem::path(dir) / "analytics_queue.jsonl";
+    if (queue_.empty()) {
+        std::filesystem::remove(target, ec);
+        return;
+    }
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        return;
+    }
+    const std::filesystem::path temp = std::filesystem::path(dir) / "analytics_queue.jsonl.tmp";
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            return;
+        }
+        for (const auto& ev : queue_) {
+            out << "{\"event_id\":" << json_quote(ev.event_id)
+                << ",\"event\":" << json_quote(ev.event_name)
+                << ",\"queued_at\":" << ev.queued_at_sec
+                << ",\"priority\":" << ev.priority
+                << ",\"payload\":" << ev.payload_json << "}\n";
+        }
+        out.flush();
+    }
+    std::filesystem::rename(temp, target, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(target, rm_ec);
+        ec.clear();
+        std::filesystem::rename(temp, target, ec);
+    }
+}
+
+void Client::prune_and_cap_queue(int64_t now_sec) {
+    const int64_t cutoff = now_sec - max_queue_age_sec_;
+    std::vector<QueuedEvent> kept;
+    kept.reserve(queue_.size());
+    size_t total_bytes = 0;
+    for (auto& ev : queue_) {
+        if (ev.queued_at_sec < cutoff) {
+            continue;
+        }
+        total_bytes += ev.payload_json.size();
+        kept.push_back(std::move(ev));
+    }
+    queue_ = std::move(kept);
+    while (queue_.size() > max_queue_events_ || total_bytes > max_queue_bytes_) {
+        size_t drop_idx = queue_.size();
+        for (int prio = 1; prio <= 3 && drop_idx == queue_.size(); ++prio) {
+            for (size_t i = 0; i < queue_.size(); ++i) {
+                if (queue_[i].priority == prio) {
+                    drop_idx = i;
+                    break;
+                }
+            }
+        }
+        if (drop_idx == queue_.size()) {
+            drop_idx = 0;
+        }
+        total_bytes = total_bytes > queue_[drop_idx].payload_json.size()
+                          ? total_bytes - queue_[drop_idx].payload_json.size()
+                          : 0;
+        queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(drop_idx));
+    }
+}
+
+void Client::ensure_analytics_loaded(int64_t now_sec) {
+    if (analytics_loaded_) {
+        return;
+    }
+    analytics_loaded_ = true;
+    load_state_from_disk();
+    if (consent_ == ConsentState::Denied) {
+        queue_.clear();
+        save_queue_to_disk();
+        return;
+    }
+    load_queue_from_disk(now_sec);
+}
+
+Result Client::enqueue_analytics_event(const std::string& event_name,
+                                       const std::vector<std::pair<std::string, std::string>>& typed_fields,
+                                       const std::string& extra_object_json,
+                                       int64_t now_sec,
+                                       const std::string& override_session_id,
+                                       int64_t override_client_time) {
+    ensure_analytics_loaded(now_sec);
+    if (!consent_allows_tracking()) {
+        const char* reason = consent_ == ConsentState::Denied ? "consent_denied" : "consent_pending";
+        return ok_data(std::string("{\"queued\":false,\"reason\":") + json_quote(reason) + "}");
+    }
+    const std::string sid = is_hex32(override_session_id) ? override_session_id : ensure_session_id();
+    const bool has_id = can_use_install_id();
+    std::string eid;
+    do {
+        eid = new_random_hex32();
+    } while (eid == sid || (has_id && eid == install_id_));
+
+    const int64_t client_time = override_client_time > 0 ? override_client_time : now_sec;
+    std::vector<std::pair<std::string, std::string>> fields;
+    std::set<std::string> seen;
+    auto add_raw = [&](const std::string& k, const std::string& raw_val) {
+        if (k.empty() || raw_val.empty() || raw_val == "null" || seen.count(k) || fields.size() >= 32) {
+            return;
+        }
+        seen.insert(k);
+        fields.emplace_back(k, raw_val);
+    };
+    add_raw("event", json_quote(event_name));
+    add_raw("event_id", json_quote(eid));
+    add_raw("session_id", json_quote(sid));
+    add_raw("client_time", std::to_string(client_time));
+    add_raw("anonymous", has_id ? "false" : "true");
+    if (has_id) {
+        add_raw("install_id", json_quote(install_id_));
+    }
+
+    for (const auto& kv : typed_fields) {
+        if (kv.first == "event" || kv.first == "event_id" || kv.first == "install_id" ||
+            kv.first == "device_uid" || kv.first == "anonymous") {
+            continue;
+        }
+        add_raw(kv.first, kv.second);
+    }
+    if (!extra_object_json.empty()) {
+        for (const auto& kv : parse_top_level_object(extra_object_json)) {
+            if (kv.first == "event" || kv.first == "event_id" || kv.first == "install_id" ||
+                kv.first == "device_uid" || kv.first == "anonymous" || kv.first == "session_id" ||
+                kv.first == "client_time") {
+                continue;
+            }
+            add_raw(kv.first, kv.second);
+        }
+    }
+    if (!is_launch_event(event_name)) {
+        add_raw("platform", json_quote(current_platform()));
+        add_raw("sdk_version", json_quote("blazium-defold/1.0.0"));
+        if (!language_.empty()) add_raw("language", json_quote(language_));
+        if (!app_version_.empty()) add_raw("app_version", json_quote(app_version_));
+        if (!engine_version_.empty()) add_raw("engine_version", json_quote(engine_version_));
+        if (!os_version_.empty()) add_raw("os_version", json_quote(os_version_));
+        if (!config_version_.empty()) add_raw("config_version", json_quote(config_version_));
+        const std::string& tv = !player_group_.empty() ? player_group_ : test_version_;
+        if (!tv.empty()) add_raw("test_version", json_quote(tv));
+        if (!current_screen_.empty()) add_raw("screen", json_quote(current_screen_));
+        size_t g_added = 0;
+        for (const auto& kv : global_fields_json_) {
+            if (g_added >= kMaxGlobalFields) break;
+            add_raw(kv.first, kv.second);
+            ++g_added;
+        }
+    }
+
+    std::ostringstream payload;
+    payload << "{";
+    for (size_t i = 0; i < fields.size(); ++i) {
+        if (i > 0) payload << ",";
+        payload << json_quote(fields[i].first) << ":" << fields[i].second;
+    }
+    payload << "}";
+    const std::string payload_str = payload.str();
+    if (payload_str.size() > kMaxEventBytes) {
+        return fail("BAD_REQUEST", "event is larger than 4 KiB");
+    }
+
+    QueuedEvent q;
+    q.event_id = eid;
+    q.event_name = event_name;
+    q.queued_at_sec = now_sec;
+    q.priority = event_priority(event_name);
+    q.payload_json = payload_str;
+    queue_.push_back(std::move(q));
+    prune_and_cap_queue(now_sec);
+    save_queue_to_disk();
+
+    if (queue_.size() >= flush_threshold_ && !app_id_.empty() && !build_id_.empty()) {
+        flush_analytics_queue(now_sec * 1000, false);
+    }
+
+    std::ostringstream res;
+    res << "{\"event_id\":" << json_quote(eid)
+        << ",\"session_id\":" << json_quote(sid)
+        << ",\"queued\":true,\"queue_size\":" << queue_.size() << "}";
+    return ok_data(res.str());
+}
+
+Result Client::flush_analytics_queue(int64_t now_ms, bool force) {
+    const int64_t now_sec = now_ms / 1000;
+    ensure_analytics_loaded(now_sec);
+    if (!consent_allows_tracking()) {
+        return ok_data("{\"sent\":0,\"accepted\":0,\"rejected\":0,\"queued\":0}");
+    }
+    prune_and_cap_queue(now_sec);
+    if (queue_.empty()) {
+        save_queue_to_disk();
+        return ok_data("{\"sent\":0,\"accepted\":0,\"rejected\":0,\"queued\":0}");
+    }
+    if (!force && now_ms < next_retry_ms_) {
+        std::ostringstream ss;
+        ss << "{\"sent\":0,\"accepted\":0,\"rejected\":0,\"queued\":" << queue_.size() << ",\"backoff\":true}";
+        return ok_data(ss.str());
+    }
+    const std::string effective_app = !app_id_.empty() ? app_id_ : connect_game_uid_;
+    const bool use_public = !effective_app.empty() && !build_id_.empty();
+    if (!use_public && connect_jwt_.empty()) {
+        return fail("BAD_REQUEST", "app_id and build_id are required to flush analytics");
+    }
+
+    size_t total_sent = 0;
+    size_t total_rejected = 0;
+    for (int round = 0; round < 10 && !queue_.empty(); ++round) {
+        std::ostringstream body;
+        body << "{\"partial\":true";
+        if (editor_) body << ",\"editor\":true";
+        if (debug_build_) body << ",\"debug_build\":true";
+        if (editor_test_) body << ",\"editor_test\":true";
+        if (!use_public) {
+            body << ",\"kind\":\"events\",\"request_id\":" << json_quote(new_random_hex32());
+        }
+        body << ",\"events\":[";
+        size_t batch_count = 0;
+        size_t used_bytes = 64;
+        for (size_t i = 0; i < queue_.size() && batch_count < kMaxBatchEvents; ++i) {
+            const size_t add = queue_[i].payload_json.size() + (batch_count > 0 ? 1 : 0);
+            if (batch_count > 0 && used_bytes + add > kMaxRequestBytes) {
+                break;
+            }
+            if (batch_count > 0) body << ",";
+            body << queue_[i].payload_json;
+            used_bytes += add;
+            ++batch_count;
+        }
+        body << "]}";
+        if (batch_count == 0) {
+            break;
+        }
+
+        HttpRequest req;
+        req.method = "POST";
+        req.body = body.str();
+        req.headers["Content-Type"] = "application/json";
+        req.headers["Accept"] = "application/json";
+        if (use_public) {
+            req.url = endpoint_;
+            req.headers["X-App-Id"] = effective_app;
+            req.headers["X-Build-Id"] = build_id_;
+        } else {
+            req.url = "https://api.blazium.online/api/v1/private/player/progress";
+            req.authorization = "Bearer " + connect_jwt_;
+        }
+
+        const HttpResponse resp = send_(req);
+        if (resp.status >= 200 && resp.status < 300) {
+            retry_failures_ = 0;
+            next_retry_ms_ = 0;
+            const auto rej = parse_rejected_indices(resp.body);
+            total_rejected += rej.size();
+            total_sent += batch_count;
+            queue_.erase(queue_.begin(), queue_.begin() + static_cast<std::ptrdiff_t>(batch_count));
+            save_queue_to_disk();
+            continue;
+        }
+        if (resp.status == 0 || resp.status == 429 || resp.status >= 500) {
+            ++retry_failures_;
+            int64_t wait_ms = resp.retry_after_seconds > 0
+                                  ? static_cast<int64_t>(resp.retry_after_seconds) * 1000
+                                  : std::min<int64_t>(60000, 1000LL * (1LL << std::min(6, retry_failures_ - 1)));
+            next_retry_ms_ = now_ms + wait_ms;
+            save_queue_to_disk();
+            const std::string code = resp.status == 429 ? "RATE_LIMITED" : (resp.status == 0 ? "NETWORK" : "SERVER_ERROR");
+            return fail(code, resp.body.empty() ? "analytics delivery will retry later" : resp.body, true);
+        }
+        // 4xx with partial rejected indices: drop only refused rows.
+        const auto rej = parse_rejected_indices(resp.body);
+        if (!rej.empty()) {
+            std::set<size_t> drop;
+            for (int idx : rej) {
+                if (idx >= 0 && static_cast<size_t>(idx) < batch_count) {
+                    drop.insert(static_cast<size_t>(idx));
+                }
+            }
+            if (!drop.empty()) {
+                for (auto it = drop.rbegin(); it != drop.rend(); ++it) {
+                    queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(*it));
+                }
+                total_rejected += drop.size();
+                save_queue_to_disk();
+                continue;
+            }
+        }
+        if (resp.status == 400 || resp.status == 413) {
+            queue_.erase(queue_.begin(), queue_.begin() + static_cast<std::ptrdiff_t>(batch_count));
+            total_rejected += batch_count;
+            save_queue_to_disk();
+            return fail("BAD_REQUEST", resp.body.empty() ? "analytics batch refused" : resp.body, false);
+        }
+        return fail("AUTH_REQUIRED", resp.body.empty() ? "analytics credentials refused" : resp.body, false);
+    }
+
+    const size_t accepted = total_sent >= total_rejected ? (total_sent - total_rejected) : 0;
+    std::ostringstream ss;
+    ss << "{\"sent\":" << total_sent
+       << ",\"accepted\":" << accepted
+       << ",\"rejected\":" << total_rejected
+       << ",\"queued\":" << queue_.size() << "}";
+    return ok_data(ss.str());
+}
+
+Result Client::analytics_dispatch(const CallInput& in) {
+    const int64_t now_ms = current_unix_ms(in.now_ms);
+    const int64_t now_sec = now_ms / 1000;
+    const auto pairs = parse_top_level_object(in.args_json);
+
+    if (in.name == "configure_analytics") {
+        const std::string dir = find_string_field(pairs, "storage_dir");
+        if (!dir.empty()) {
+            set_storage_dir(dir);
+        }
+        const std::string aid = find_string_field(pairs, "app_id");
+        if (!aid.empty()) app_id_ = aid;
+        const std::string gid = find_string_field(pairs, "game_uid");
+        if (!gid.empty() && app_id_.empty()) app_id_ = gid;
+        const std::string bid = find_string_field(pairs, "build_id");
+        if (!bid.empty()) build_id_ = bid;
+        const std::string av = find_string_field(pairs, "app_version");
+        if (!av.empty()) app_version_ = av;
+        const std::string ev = find_string_field(pairs, "engine_version");
+        if (!ev.empty()) engine_version_ = ev;
+        const std::string ov = find_string_field(pairs, "os_version");
+        if (!ov.empty()) os_version_ = ov;
+        const std::string lang = find_string_field(pairs, "language");
+        if (!lang.empty()) language_ = lang;
+        const std::string cv = find_string_field(pairs, "config_version");
+        if (!cv.empty()) config_version_ = cv;
+        const std::string tv = find_string_field(pairs, "test_version");
+        if (!tv.empty()) test_version_ = tv;
+        const std::string ep = find_string_field(pairs, "endpoint");
+        if (!ep.empty()) endpoint_ = ep;
+        bool bval = false;
+        if (find_bool_field(pairs, "require_consent", bval)) require_consent_ = bval;
+        if (find_bool_field(pairs, "debug_build", bval)) debug_build_ = bval;
+        if (find_bool_field(pairs, "editor", bval)) editor_ = bval;
+        if (find_bool_field(pairs, "editor_test", bval)) editor_test_ = bval;
+        int64_t ival = 0;
+        if (find_int64_field(pairs, "max_queue_events", ival) && ival > 0) max_queue_events_ = static_cast<size_t>(ival);
+        if (find_int64_field(pairs, "max_queue_bytes", ival) && ival >= 4096) max_queue_bytes_ = static_cast<size_t>(ival);
+        if (find_int64_field(pairs, "max_queue_age_sec", ival) && ival > 0) max_queue_age_sec_ = ival;
+        if (find_int64_field(pairs, "flush_threshold", ival) && ival > 0) flush_threshold_ = static_cast<size_t>(ival);
+        ensure_analytics_loaded(now_sec);
+        std::ostringstream ss;
+        ss << "{\"app_id\":" << json_quote(app_id_)
+           << ",\"build_id\":" << json_quote(build_id_)
+           << ",\"session_id\":" << json_quote(ensure_session_id())
+           << ",\"install_id\":" << json_quote(can_use_install_id() ? install_id_ : "") << "}";
+        return ok_data(ss.str());
+    }
+
+    ensure_analytics_loaded(now_sec);
+
+    if (in.name == "device_uid") {
+        // Never fabricate a fresh unsaved device ID on every start; return the persisted install ID after consent.
+        const std::string id = can_use_install_id() ? install_id_ : "";
+        device_uid_ = id;
+        return ok_data(std::string("{\"device_uid\":") + json_quote(id) + ",\"install_id\":" + json_quote(id) + "}");
+    }
+
+    if (in.name == "set_consent") {
+        bool granted = false;
+        bool found = find_bool_field(pairs, "analytics", granted) || find_bool_field(pairs, "consent", granted);
+        if (!found) {
+            return fail("BAD_REQUEST", "consent boolean is required");
+        }
+        bool req = false;
+        if (find_bool_field(pairs, "required", req)) {
+            require_consent_ = req;
+        }
+        if (!granted) {
+            consent_ = ConsentState::Denied;
+            queue_.clear();
+            install_id_.clear();
+            device_uid_.clear();
+            save_queue_to_disk();
+            save_state_to_disk();
+            return ok_data("{\"consent\":\"denied\",\"install_id\":\"\",\"queued\":0}");
+        }
+        consent_ = ConsentState::Granted;
+        if (!is_hex32(install_id_)) {
+            do {
+                install_id_ = new_random_hex32();
+            } while (install_id_ == session_id_);
+        }
+        device_uid_ = install_id_;
+        save_state_to_disk();
+        return ok_data(std::string("{\"consent\":\"granted\",\"install_id\":") + json_quote(install_id_) + "}");
+    }
+
+    if (in.name == "reset_install_id") {
+        if (consent_ != ConsentState::Granted) {
+            install_id_.clear();
+            device_uid_.clear();
+            save_state_to_disk();
+            return ok_data("{\"install_id\":\"\"}");
+        }
+        const std::string prev = install_id_;
+        do {
+            install_id_ = new_random_hex32();
+        } while (install_id_ == prev || install_id_ == session_id_);
+        device_uid_ = install_id_;
+        save_state_to_disk();
+        return ok_data(std::string("{\"install_id\":") + json_quote(install_id_) + "}");
+    }
+
+    if (in.name == "delete_my_data") {
+        queue_.clear();
+        install_id_.clear();
+        device_uid_.clear();
+        level_attempts_.clear();
+        total_playtime_seconds_ = 0;
+        session_count_ = 0;
+        global_fields_json_.clear();
+        player_group_.clear();
+        consent_ = ConsentState::Denied;
+        save_queue_to_disk();
+        save_state_to_disk();
+        return ok_data("{\"cleared\":true,\"consent\":\"denied\"}");
+    }
+
+    if (in.name == "analytics_state") {
+        const char* cs = consent_ == ConsentState::Granted ? "granted" : (consent_ == ConsentState::Denied ? "denied" : "unknown");
+        std::ostringstream ss;
+        ss << "{\"app_id\":" << json_quote(app_id_)
+           << ",\"build_id\":" << json_quote(build_id_)
+           << ",\"session_id\":" << json_quote(ensure_session_id())
+           << ",\"session_active\":" << (session_active_ ? "true" : "false")
+           << ",\"install_id\":" << json_quote(can_use_install_id() ? install_id_ : "")
+           << ",\"consent\":" << json_quote(cs)
+           << ",\"queued\":" << queue_.size()
+           << ",\"total_playtime_seconds\":" << total_playtime_seconds_
+           << ",\"session_count\":" << session_count_
+           << ",\"current_screen\":" << json_quote(current_screen_)
+           << ",\"player_group\":" << json_quote(player_group_) << "}";
+        return ok_data(ss.str());
+    }
+
+    if (in.name == "set_global_fields") {
+        bool clear = false;
+        if (find_bool_field(pairs, "clear", clear) && clear) {
+            global_fields_json_.clear();
+            return ok_data("{\"global_fields\":{}}");
+        }
+        std::string fields_obj;
+        auto src_pairs = find_raw_field(pairs, "fields", fields_obj) ? parse_top_level_object(fields_obj) : pairs;
+        auto next = global_fields_json_;
+        for (const auto& kv : src_pairs) {
+            if (kv.first == "clear" || kv.first == "fields") continue;
+            if (kv.second == "null" || kv.second == "\"\"") {
+                next.erase(kv.first);
+            } else {
+                next[kv.first] = kv.second;
+            }
+        }
+        if (next.size() > kMaxGlobalFields) {
+            return fail("BAD_REQUEST", "at most 3 global fields are allowed");
+        }
+        global_fields_json_ = std::move(next);
+        std::ostringstream ss;
+        ss << "{\"global_fields\":{";
+        bool first = true;
+        for (const auto& kv : global_fields_json_) {
+            if (!first) ss << ",";
+            first = false;
+            ss << json_quote(kv.first) << ":" << kv.second;
+        }
+        ss << "}}";
+        return ok_data(ss.str());
+    }
+
+    if (in.name == "set_player_group") {
+        std::string g = find_string_field(pairs, "group");
+        if (g.empty()) g = find_string_field(pairs, "test_version");
+        player_group_ = trim(g).substr(0, 64);
+        return ok_data(std::string("{\"player_group\":") + json_quote(player_group_) + "}");
+    }
+
+    if (in.name == "start_session") {
+        bool force = false;
+        find_bool_field(pairs, "force", force);
+        const std::string custom_sid = find_string_field(pairs, "session_id");
+        if (is_hex32(custom_sid) && custom_sid != install_id_) {
+            session_id_ = custom_sid;
+        } else if (force || !is_hex32(session_id_)) {
+            do {
+                session_id_ = new_random_hex32();
+            } while (!install_id_.empty() && session_id_ == install_id_);
+        }
+        session_active_ = true;
+        session_started_sec_ = now_sec;
+        ++session_count_;
+        save_state_to_disk();
+        return enqueue_analytics_event("session_start", {}, "", now_sec);
+    }
+
+    if (in.name == "end_session") {
+        int64_t secs = 0;
+        if (!find_int64_field(pairs, "seconds", secs)) {
+            secs = session_started_sec_ > 0 ? std::max<int64_t>(0, now_sec - session_started_sec_) : 0;
+        }
+        secs = std::max<int64_t>(0, std::min<int64_t>(86400, secs));
+        session_active_ = false;
+        total_playtime_seconds_ += secs;
+        save_state_to_disk();
+        return enqueue_analytics_event("session_end", {{"seconds", std::to_string(secs)}}, "", now_sec);
+    }
+
+    if (in.name == "flush" || in.name == "flush_events") {
+        return flush_analytics_queue(now_ms, true);
+    }
+
+    if (in.name == "queue_event" || in.name == "track") {
+        std::string ev_name = to_lower(trim(find_string_field(pairs, "name")));
+        if (ev_name.empty()) {
+            ev_name = to_lower(trim(find_string_field(pairs, "event")));
+        }
+        if (ev_name.empty() || ev_name.size() > 128) {
+            return fail("BAD_REQUEST", "event name is required");
+        }
+        std::vector<std::pair<std::string, std::string>> typed;
+        std::string fields_obj;
+        if (find_raw_field(pairs, "fields", fields_obj)) {
+            for (const auto& kv : parse_top_level_object(fields_obj)) {
+                typed.push_back(kv);
+            }
+        }
+        std::string props_obj;
+        if (find_raw_field(pairs, "properties", props_obj)) {
+            for (const auto& kv : parse_top_level_object(props_obj)) {
+                typed.push_back(kv);
+            }
+        }
+        for (const auto& kv : pairs) {
+            if (kv.first == "name" || kv.first == "event" || kv.first == "fields" || kv.first == "properties") {
+                continue;
+            }
+            typed.push_back(kv);
+        }
+        return enqueue_analytics_event(ev_name, typed, "", now_sec);
+    }
+
+    auto pick = [&](const std::vector<std::string>& allowed) {
+        std::vector<std::pair<std::string, std::string>> out;
+        for (const auto& key : allowed) {
+            std::string raw;
+            if (find_raw_field(pairs, key, raw) && raw != "null") {
+                out.emplace_back(key, raw);
+            }
+        }
+        return out;
+    };
+
+    if (in.name == "level_start" || in.name == "level_complete" || in.name == "level_fail") {
+        const std::string level = trim(find_string_field(pairs, "level"));
+        if (level.empty()) {
+            return fail("BAD_REQUEST", "level is required");
+        }
+        auto typed = pick({"world", "stage", "score", "attempt", "seconds", "reason"});
+        typed.emplace_back("level", json_quote(level));
+        std::string existing_attempt;
+        if (in.name == "level_start") {
+            const int64_t next_attempt = level_attempts_[level] + 1;
+            level_attempts_[level] = next_attempt;
+            save_state_to_disk();
+            if (!find_raw_field(pairs, "attempt", existing_attempt)) {
+                typed.emplace_back("attempt", std::to_string(next_attempt));
+            }
+        } else if (!find_raw_field(pairs, "attempt", existing_attempt)) {
+            const int64_t cur = level_attempts_.count(level) ? level_attempts_[level] : 1;
+            typed.emplace_back("attempt", std::to_string(cur));
+        }
+        return enqueue_analytics_event(in.name, typed, "", now_sec);
+    }
+
+    if (in.name == "currency_earned" || in.name == "currency_spent") {
+        const std::string currency = trim(find_string_field(pairs, "currency"));
+        double amount = 0;
+        if (currency.empty()) {
+            return fail("BAD_REQUEST", "currency is required");
+        }
+        if (!find_double_field(pairs, "amount", amount) || amount <= 0) {
+            return fail("BAD_REQUEST", "amount must be greater than 0");
+        }
+        auto typed = pick({"amount", "item_type", "item_id", "balance"});
+        typed.emplace_back("currency", json_quote(currency));
+        return enqueue_analytics_event(in.name, typed, "", now_sec);
+    }
+
+    if (in.name == "item_acquired" || in.name == "item_used") {
+        const std::string item_id = trim(find_string_field(pairs, "item_id"));
+        if (item_id.empty()) {
+            return fail("BAD_REQUEST", "item_id is required");
+        }
+        auto typed = pick({"item_type", "amount", "source"});
+        typed.emplace_back("item_id", json_quote(item_id));
+        return enqueue_analytics_event(in.name, typed, "", now_sec);
+    }
+
+    if (in.name == "match_start" || in.name == "match_end") {
+        auto typed = pick({"mode", "map", "result", "score", "seconds", "players"});
+        return enqueue_analytics_event(in.name, typed, "", now_sec);
+    }
+
+    if (in.name == "tutorial_step") {
+        std::string step_raw;
+        if (!find_raw_field(pairs, "step", step_raw) || step_raw == "null" || step_raw == "\"\"") {
+            return fail("BAD_REQUEST", "step is required");
+        }
+        auto typed = pick({"step", "name", "completed"});
+        return enqueue_analytics_event("tutorial_step", typed, "", now_sec);
+    }
+
+    if (in.name == "ui_action") {
+        const std::string name = trim(find_string_field(pairs, "name"));
+        if (name.empty()) {
+            return fail("BAD_REQUEST", "name is required");
+        }
+        auto typed = pick({"screen"});
+        typed.emplace_back("name", json_quote(name));
+        return enqueue_analytics_event("ui_action", typed, "", now_sec);
+    }
+
+    if (in.name == "screen") {
+        std::string sc = trim(find_string_field(pairs, "screen"));
+        if (sc.empty()) sc = trim(find_string_field(pairs, "name"));
+        if (sc.empty()) {
+            return fail("BAD_REQUEST", "screen name is required");
+        }
+        current_screen_ = sc;
+        std::vector<std::pair<std::string, std::string>> typed = {
+            {"name", json_quote("screen_view")},
+            {"screen", json_quote(sc)},
+        };
+        std::string fields_obj;
+        find_raw_field(pairs, "fields", fields_obj);
+        return enqueue_analytics_event("ui_action", typed, fields_obj, now_sec);
+    }
+
+    if (in.name == "purchase") {
+        const std::string currency = to_upper(trim(find_string_field(pairs, "currency")));
+        const std::string item_id = trim(find_string_field(pairs, "item_id"));
+        double amount = 0;
+        const bool iso_ok = currency.size() == 3 &&
+                            std::isalpha(static_cast<unsigned char>(currency[0])) &&
+                            std::isalpha(static_cast<unsigned char>(currency[1])) &&
+                            std::isalpha(static_cast<unsigned char>(currency[2]));
+        if (!iso_ok) {
+            return fail("BAD_REQUEST", "currency must be a 3-letter ISO code");
+        }
+        if (!find_double_field(pairs, "amount", amount) || amount <= 0 || std::floor(amount) != amount) {
+            return fail("BAD_REQUEST", "amount must be positive integer cents");
+        }
+        if (item_id.empty()) {
+            return fail("BAD_REQUEST", "item_id is required");
+        }
+        auto typed = pick({"item_type", "place", "store", "transaction_id"});
+        typed.emplace_back("currency", json_quote(currency));
+        typed.emplace_back("amount", std::to_string(static_cast<int64_t>(amount)));
+        typed.emplace_back("item_id", json_quote(item_id));
+        return enqueue_analytics_event("purchase", typed, "", now_sec);
+    }
+
+    if (in.name == "ad_event") {
+        const std::string action = trim(find_string_field(pairs, "action"));
+        const std::string ad_type = trim(find_string_field(pairs, "ad_type"));
+        if (action.empty() || ad_type.empty()) {
+            return fail("BAD_REQUEST", "action and ad_type are required");
+        }
+        auto typed = pick({"network", "placement", "revenue", "currency", "reason", "seconds"});
+        typed.emplace_back("action", json_quote(action));
+        typed.emplace_back("ad_type", json_quote(ad_type));
+        return enqueue_analytics_event("ad_event", typed, "", now_sec);
+    }
+
+    if (in.name == "error_event") {
+        const std::string severity = trim(find_string_field(pairs, "severity"));
+        const std::string message = trim(find_string_field(pairs, "message"));
+        if (severity.empty() || message.empty()) {
+            return fail("BAD_REQUEST", "severity and message are required");
+        }
+        auto typed = pick({"where"});
+        typed.emplace_back("severity", json_quote(severity));
+        typed.emplace_back("message", json_quote(message));
+        return enqueue_analytics_event("error_event", typed, "", now_sec);
+    }
+
+    return fail("BAD_REQUEST", "unknown analytics action");
+}
+
 Result Client::connect_lobby(const CallInput& in) {
 #if defined(__EMSCRIPTEN__)
     (void)in;
@@ -496,7 +1820,6 @@ void* native_symbol(const char* name) {
 
 Result call_native(const CallInput& in) {
     if (native_symbol("BlaziumAPI_InitFlat") == nullptr && native_symbol("BlaziumAPI_StartLogin") == nullptr) {
-        // Probe one export. A missing library and a library with neither symbol both refuse.
         static bool loaded = false;
         static bool checked = false;
         if (!checked) {
@@ -671,7 +1994,8 @@ Result Client::connect_dispatch(const CallInput& in) {
         method = "GET";
         url = api + "/private/player/progress?game_id=" + game;
         body.clear();
-    } else if (in.name == "unlock_achievement" || in.name == "set_stat" || in.name == "record_event" || in.name == "queue_event" || in.name == "flush_events" || in.name == "record_standard_events" || in.name == "record_standard_batch") {
+    } else if (in.name == "unlock_achievement" || in.name == "set_stat" || in.name == "record_event" ||
+               in.name == "record_standard_events" || in.name == "record_standard_batch") {
         url = api + "/private/player/progress";
     } else if (in.name == "report_bug") {
         url = api + "/games/" + game + "/bugs";
@@ -772,6 +2096,8 @@ Result Client::call(const CallInput& in, Host* host) {
             }
             return posted;
         }
+    } else if (is_analytics_method(in.table, in.name)) {
+        return analytics_dispatch(in);
     } else if (spec->web == WebPolicy::Unsupported || spec->web == WebPolicy::Call || spec->web == WebPolicy::Token) {
         if (in.table == "sapi") {
             HttpRequest request;
@@ -824,10 +2150,7 @@ Result Client::call(const CallInput& in, Host* host) {
         return ok_data(std::string("{\"epoch\":") + std::to_string(epoch_) + "}");
     }
     if (in.name == "device_uid") {
-        if (device_uid_.empty()) {
-            device_uid_ = new_idempotency_key();
-        }
-        return ok_data(std::string("{\"device_uid\":\"") + device_uid_ + "\"}");
+        return analytics_dispatch(in);
     }
     if (in.name == "is_web_bridged") {
         return ok_data(in.web && host && host->has_blazium() ? "{\"bridged\":true}" : "{\"bridged\":false}");

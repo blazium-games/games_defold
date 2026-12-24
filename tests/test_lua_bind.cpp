@@ -1,0 +1,134 @@
+#include "blazium_bind.h"
+
+#include <dmsdk/sdk.h>
+
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+void expect(bool condition, const char* message) {
+    if (!condition) {
+        std::cerr << "FAIL " << message << "\n";
+        ++g_failures;
+    }
+}
+
+std::string call_lua_fn(lua_State& L, const std::string& subtable, const std::string& method,
+                        const std::vector<MockLuaValue>& args) {
+    MockLuaValue& root = L.globals["blazium"];
+    MockLuaValue* tbl = root.table->find(subtable);
+    MockLuaValue* fn = tbl && tbl->table ? tbl->table->find(method) : nullptr;
+    if (!fn || fn->type != LUA_TFUNCTION || !fn->fn) {
+        return "";
+    }
+    L.stack = args;
+    L.current_upvalues = fn->upvalues;
+    const int nret = fn->fn(&L);
+    std::string out;
+    if (nret >= 1 && !L.stack.empty() && L.stack.back().type == LUA_TSTRING) {
+        out = L.stack.back().str;
+    }
+    L.stack.clear();
+    L.current_upvalues.clear();
+    return out;
+}
+
+} // namespace
+
+int main() {
+    const auto temp_dir = std::filesystem::temp_directory_path() / ("blazium_defold_lua_test_" + blazium::new_random_hex32());
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+
+    std::vector<blazium::HttpRequest> sent;
+    blazium::Client client([&](const blazium::HttpRequest& req) {
+        sent.push_back(req);
+        blazium::HttpResponse resp;
+        resp.status = 202;
+        resp.body = "{\"count\":4,\"rejected\":[]}";
+        return resp;
+    });
+
+    lua_State L;
+    BlaziumGames_SetRuntime(&client, nullptr, false);
+    BlaziumGames_Register(&L);
+
+    // 1. Configure analytics with a native Lua table (NO JSON string!)
+    MockLuaValue cfg = MockLuaValue::make_table();
+    cfg.table->set(MockLuaValue::make_str("storage_dir"), MockLuaValue::make_str(temp_dir.string()));
+    cfg.table->set(MockLuaValue::make_str("app_id"), MockLuaValue::make_str("11111111-1111-4111-8111-111111111111"));
+    cfg.table->set(MockLuaValue::make_str("build_id"), MockLuaValue::make_str("defold-build-7"));
+    const std::string cfg_res = call_lua_fn(L, "games", "configure_analytics", {cfg});
+    expect(cfg_res.find("\"ok\":true") != std::string::npos, "configure_analytics accepts Lua table");
+
+    // 2. Grant consent with a native Lua boolean
+    const std::string consent_res = call_lua_fn(L, "games", "set_consent", {MockLuaValue::make_bool(true)});
+    expect(consent_res.find("\"consent\":\"granted\"") != std::string::npos, "set_consent accepts native Lua boolean");
+
+    // 3. Call level_complete with a native Lua table
+    MockLuaValue lvl = MockLuaValue::make_table();
+    lvl.table->set(MockLuaValue::make_str("level"), MockLuaValue::make_str("world-1-boss"));
+    lvl.table->set(MockLuaValue::make_str("score"), MockLuaValue::make_num(4200));
+    lvl.table->set(MockLuaValue::make_str("seconds"), MockLuaValue::make_num(38));
+    const std::string lvl_res = call_lua_fn(L, "games", "level_complete", {lvl});
+    expect(lvl_res.find("\"queued\":true") != std::string::npos, "level_complete accepts Lua table and queues");
+
+    // 4. Call track("boss_killed", { boss = "dragon", tags = { "fire", "raid" } })
+    MockLuaValue fields = MockLuaValue::make_table();
+    fields.table->set(MockLuaValue::make_str("boss"), MockLuaValue::make_str("dragon"));
+    MockLuaValue tags = MockLuaValue::make_table();
+    tags.table->set(MockLuaValue::make_num(1), MockLuaValue::make_str("fire"));
+    tags.table->set(MockLuaValue::make_num(2), MockLuaValue::make_str("raid"));
+    fields.table->set(MockLuaValue::make_str("tags"), tags);
+    const std::string track_res = call_lua_fn(L, "games", "track", {MockLuaValue::make_str("boss_killed"), fields});
+    expect(track_res.find("\"queued\":true") != std::string::npos, "track accepts (string, Lua table) with array");
+
+    // 5. Call queue_event with a Lua table AND with legacy JSON string
+    MockLuaValue qev = MockLuaValue::make_table();
+    qev.table->set(MockLuaValue::make_str("event"), MockLuaValue::make_str("item_used"));
+    qev.table->set(MockLuaValue::make_str("item_id"), MockLuaValue::make_str("potion"));
+    qev.table->set(MockLuaValue::make_str("amount"), MockLuaValue::make_num(2));
+    expect(call_lua_fn(L, "games", "queue_event", {qev}).find("\"queued\":true") != std::string::npos,
+           "queue_event accepts Lua table");
+    expect(call_lua_fn(L, "games", "queue_event", {MockLuaValue::make_str("{\"event\":\"legacy_ev\",\"n\":1}")})
+               .find("\"queued\":true") != std::string::npos,
+           "queue_event keeps backward-compatible JSON string support");
+    expect(sent.empty(), "queued Lua events wait for flush rather than firing immediately");
+
+    // 6. Native Lua string for set_player_group
+    expect(call_lua_fn(L, "games", "set_player_group", {MockLuaValue::make_str("group_alpha")})
+               .find("\"group_alpha\"") != std::string::npos,
+           "set_player_group accepts plain Lua string");
+
+    // 7. Flush and inspect exact JSON sent to /public/events
+    const std::string flush_res = call_lua_fn(L, "games", "flush", {});
+    expect(flush_res.find("\"sent\":4") != std::string::npos, "flush sends all 4 queued Lua events");
+    expect(sent.size() == 1, "all 4 events delivered in one batch");
+    if (!sent.empty()) {
+        expect(sent[0].url == "https://api.blazium.online/api/v1/public/events", "batch targets /public/events");
+        expect(sent[0].headers["X-App-Id"] == "11111111-1111-4111-8111-111111111111", "X-App-Id header set");
+        expect(sent[0].headers["X-Build-Id"] == "defold-build-7", "X-Build-Id header set");
+        expect(sent[0].body.find("\"level\":\"world-1-boss\"") != std::string::npos, "Lua table level preserved");
+        expect(sent[0].body.find("\"score\":4200") != std::string::npos, "Lua table number preserved");
+        expect(sent[0].body.find("\"boss\":\"dragon\"") != std::string::npos, "track fields serialized");
+        expect(sent[0].body.find("[\"fire\",\"raid\"]") != std::string::npos, "Lua array serialized as JSON array");
+        expect(sent[0].body.find("\"item_id\":\"potion\"") != std::string::npos, "queue_event Lua table serialized");
+        expect(sent[0].body.find("\"legacy_ev\"") != std::string::npos, "legacy JSON string still works");
+    }
+
+    BlaziumGames_SetRuntime(nullptr, nullptr, false);
+    std::filesystem::remove_all(temp_dir, ec);
+
+    if (g_failures != 0) {
+        std::cerr << g_failures << " failure(s)\n";
+        return EXIT_FAILURE;
+    }
+    std::cout << "blazium lua bind tests passed\n";
+    return EXIT_SUCCESS;
+}

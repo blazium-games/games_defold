@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -49,6 +50,7 @@ struct Host {
 struct HttpResponse {
     int status = 0;
     std::string body;
+    int retry_after_seconds = 0;
 };
 
 struct HttpRequest {
@@ -57,6 +59,7 @@ struct HttpRequest {
     std::string body;
     std::string idempotency_key;
     std::string authorization;
+    std::map<std::string, std::string> headers;
     int attempt = 0;
 };
 
@@ -97,6 +100,7 @@ struct SapiAttempt {
 
 SapiAttempt sapi_attempt(int status, int attempt, int max_retries);
 std::string new_idempotency_key();
+std::string new_random_hex32();
 
 struct Envelope {
     int v = 1;
@@ -139,6 +143,20 @@ struct CallInput {
     int64_t now_ms = 0;
 };
 
+enum class ConsentState {
+    Unknown,
+    Granted,
+    Denied,
+};
+
+struct QueuedEvent {
+    std::string event_id;
+    std::string event_name;
+    int64_t queued_at_sec = 0;
+    int priority = 1;
+    std::string payload_json;
+};
+
 class Client {
 public:
     explicit Client(HttpSend send = {});
@@ -147,12 +165,33 @@ public:
     LobbySession& lobby() { return lobby_; }
     void set_listener(std::function<void(const std::string&, const std::string&)> listener);
     void set_socket(SocketSend socket);
+    void set_storage_dir(const std::string& dir);
+    std::string storage_dir() const { return storage_dir_; }
     void emit(const std::string& event, const std::string& json);
     static bool known_event(const std::string& event);
 
 private:
     Result connect_dispatch(const CallInput& in);
     Result connect_lobby(const CallInput& in);
+    Result analytics_dispatch(const CallInput& in);
+    void ensure_analytics_loaded(int64_t now_sec);
+    void load_state_from_disk();
+    void save_state_to_disk() const;
+    void load_queue_from_disk(int64_t now_sec);
+    void save_queue_to_disk() const;
+    void prune_and_cap_queue(int64_t now_sec);
+    std::string resolved_storage_dir() const;
+    std::string ensure_session_id();
+    bool consent_allows_tracking() const;
+    bool can_use_install_id() const;
+    Result enqueue_analytics_event(const std::string& event_name,
+                                   const std::vector<std::pair<std::string, std::string>>& typed_fields,
+                                   const std::string& extra_object_json,
+                                   int64_t now_sec,
+                                   const std::string& override_session_id = "",
+                                   int64_t override_client_time = 0);
+    Result flush_analytics_queue(int64_t now_ms, bool force);
+
     HttpSend send_;
     SocketSend socket_;
     TokenCache tokens_;
@@ -164,6 +203,41 @@ private:
     std::string connect_secret_;
     std::string connect_jwt_;
     std::string connect_game_uid_;
+
+    // Persistent analytics state & disk-backed queue.
+    std::string storage_dir_;
+    bool analytics_loaded_ = false;
+    ConsentState consent_ = ConsentState::Unknown;
+    bool require_consent_ = false;
+    std::string app_id_;
+    std::string build_id_;
+    std::string app_version_;
+    std::string engine_version_;
+    std::string os_version_;
+    std::string language_;
+    std::string config_version_;
+    std::string test_version_;
+    std::string player_group_;
+    std::string current_screen_;
+    std::string endpoint_ = "https://api.blazium.online/api/v1/public/events";
+    bool debug_build_ = false;
+    bool editor_ = false;
+    bool editor_test_ = false;
+    std::string install_id_;
+    std::string session_id_;
+    bool session_active_ = false;
+    int64_t session_started_sec_ = 0;
+    int64_t total_playtime_seconds_ = 0;
+    int64_t session_count_ = 0;
+    std::map<std::string, int64_t> level_attempts_;
+    std::map<std::string, std::string> global_fields_json_;
+    std::vector<QueuedEvent> queue_;
+    size_t max_queue_bytes_ = 5 * 1024 * 1024;
+    size_t max_queue_events_ = 5000;
+    int64_t max_queue_age_sec_ = 7 * 86400;
+    size_t flush_threshold_ = 50;
+    int retry_failures_ = 0;
+    int64_t next_retry_ms_ = 0;
 };
 
 const char* const* event_names();
