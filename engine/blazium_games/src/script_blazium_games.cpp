@@ -9,12 +9,80 @@
 
 #include "blazium_bind.h"
 
+#include <dmsdk/dlib/http.h>
 #include <dmsdk/sdk.h>
+
+#include <functional>
+#include <string>
 
 static blazium::Client g_Client;
 static int g_Ready = 0;
 
+namespace {
+
+// One request in flight. The callback runs on a network thread of the engine and frees it at the end.
+struct Pending {
+    blazium::HttpResponse m_Response;
+    std::function<void(const blazium::HttpResponse&)> m_Done;
+};
+
+HttpCallbackResult OnHttp(HttpRequest*, void* user_data, const HttpResponseInfo* info) {
+    Pending* pending = static_cast<Pending*>(user_data);
+    const HttpResponseEvent event = HttpResponseGetEvent(info);
+    if (event == HTTP_RESPONSE_EVENT_DATA) {
+        // An answer is a few hundred bytes. Do not let a wrong server fill the memory.
+        if (pending->m_Response.body.size() + HttpResponseGetDataSize(info) > 1024 * 1024) {
+            return HTTP_CALLBACK_RESULT_CANCEL;
+        }
+        pending->m_Response.body.append(static_cast<const char*>(HttpResponseGetData(info)), HttpResponseGetDataSize(info));
+    } else if (event == HTTP_RESPONSE_EVENT_COMPLETE) {
+        const HttpResult result = HttpResponseGetResult(info);
+        const bool answered = result == HTTP_RESULT_OK || result == HTTP_RESULT_NOT_200_OK;
+        pending->m_Response.status = answered ? HttpResponseGetStatusCode(info) : 0;
+        pending->m_Done(pending->m_Response);
+        delete pending;
+    }
+    return HTTP_CALLBACK_RESULT_CONTINUE;
+}
+
+bool StartHttp(HttpService* service, const blazium::HttpRequest& in, std::function<void(const blazium::HttpResponse&)> done) {
+    HttpRequest* request = 0;
+    if (HttpNewRequest(&request) != HTTP_RESULT_OK) {
+        return false;
+    }
+    bool ok = HttpSetMethod(request, in.method.c_str()) == HTTP_RESULT_OK && HttpSetURL(request, in.url.c_str()) == HTTP_RESULT_OK &&
+              HttpSetRequestBody(request, in.body.data(), static_cast<uint32_t>(in.body.size())) == HTTP_RESULT_OK &&
+              HttpSetTimeout(request, 60 * 1000 * 1000) == HTTP_RESULT_OK && HttpSetChunkedTransfer(request, 0) == HTTP_RESULT_OK &&
+              HttpSetIgnoreCache(request, 1) == HTTP_RESULT_OK;
+    for (const auto& header : in.headers) {
+        ok = ok && HttpAddHeader(request, (header.first + ": " + header.second).c_str()) == HTTP_RESULT_OK;
+    }
+    if (!in.idempotency_key.empty()) {
+        ok = ok && HttpAddHeader(request, ("Idempotency-Key: " + in.idempotency_key).c_str()) == HTTP_RESULT_OK;
+    }
+    if (!in.authorization.empty()) {
+        ok = ok && HttpAddHeader(request, ("Authorization: " + in.authorization).c_str()) == HTTP_RESULT_OK;
+    }
+    Pending* pending = new Pending;
+    pending->m_Done = std::move(done);
+    HttpRequestHandle handle = HTTP_REQUEST_HANDLE_INVALID;
+    ok = ok && HttpSetResponseCallback(request, OnHttp, pending) == HTTP_RESULT_OK && HttpPushRequest(service, request, &handle) == HTTP_RESULT_OK;
+    if (!ok) {
+        HttpDeleteRequest(request);
+        delete pending;
+    }
+    return ok;
+}
+
+} // namespace
+
 static dmExtension::Result Initialize(dmExtension::Params* params) {
+    HttpService* service = static_cast<HttpService*>(ExtensionParamsGetContextByName(reinterpret_cast<ExtensionParams*>(params), HTTP_SERVICE_CONTEXT_NAME));
+    if (service != 0) {
+        g_Client.set_http([service](const blazium::HttpRequest& request, std::function<void(const blazium::HttpResponse&)> done) {
+            return StartHttp(service, request, std::move(done));
+        });
+    }
     BlaziumGames_SetRuntime(&g_Client, 0, false);
     BlaziumGames_Register(params->m_L);
     g_Ready = 1;
@@ -23,6 +91,7 @@ static dmExtension::Result Initialize(dmExtension::Params* params) {
 }
 
 static dmExtension::Result Finalize(dmExtension::Params*) {
+    g_Client.set_http(blazium::HttpStart());
     BlaziumGames_SetRuntime(0, 0, false);
     g_Ready = 0;
     return dmExtension::RESULT_OK;

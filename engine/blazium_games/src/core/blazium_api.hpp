@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -40,11 +41,18 @@ struct Result {
     std::string json() const;
 };
 
+// Reads the answer of window.Blazium, with the page's own error code.
+Result page_answer(const std::string& text);
+
 struct Host {
     virtual ~Host() = default;
     virtual bool has_blazium() const = 0;
     virtual Result godot_call(const std::string& method, const std::string& params_json) = 0;
     virtual Result post_token(const std::string& url, const std::string& audience) = 0;
+    // The page answers later. godot_start returns an id, or 0 when it cannot start the call.
+    // godot_result returns false until the answer to that id is there, and gives it out once.
+    virtual int godot_start(const std::string&, const std::string&) { return 0; }
+    virtual bool godot_result(int, Result&) { return false; }
 };
 
 struct HttpResponse {
@@ -64,6 +72,9 @@ struct HttpRequest {
 };
 
 using HttpSend = std::function<HttpResponse(const HttpRequest&)>;
+// Starts a request and returns at once. The callback may run on another thread. False means the
+// request was not started and the callback will not run.
+using HttpStart = std::function<bool(const HttpRequest&, std::function<void(const HttpResponse&)>)>;
 // A platform socket. Return false when this build cannot open one; the client then uses HTTPS.
 using SocketSend = std::function<bool(const std::string& url, const std::string& protocols, const std::string& outbound, std::string& inbound)>;
 
@@ -157,6 +168,9 @@ struct QueuedEvent {
     std::string payload_json;
 };
 
+// The last bug report. A network thread may finish it, so it has its own lock.
+struct BugReport;
+
 class Client {
 public:
     explicit Client(HttpSend send = {});
@@ -165,6 +179,7 @@ public:
     LobbySession& lobby() { return lobby_; }
     void set_listener(std::function<void(const std::string&, const std::string&)> listener);
     void set_socket(SocketSend socket);
+    void set_http(HttpStart http);
     void set_storage_dir(const std::string& dir);
     std::string storage_dir() const { return storage_dir_; }
     void emit(const std::string& event, const std::string& json);
@@ -174,6 +189,9 @@ private:
     Result connect_dispatch(const CallInput& in);
     Result connect_lobby(const CallInput& in);
     Result analytics_dispatch(const CallInput& in);
+    Result report_bug(const CallInput& in, Host* host);
+    Result bug_report_result(Host* host);
+    std::string game_uid() const { return connect_game_uid_.empty() ? app_id_ : connect_game_uid_; }
     void ensure_analytics_loaded(int64_t now_sec);
     void load_state_from_disk();
     void save_state_to_disk() const;
@@ -193,6 +211,10 @@ private:
     Result flush_analytics_queue(int64_t now_ms, bool force);
 
     HttpSend send_;
+    HttpStart http_;
+    std::shared_ptr<BugReport> bug_;
+    int bug_call_ = 0;
+    bool native_ready_ = false;
     SocketSend socket_;
     TokenCache tokens_;
     LobbySession lobby_;

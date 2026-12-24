@@ -2,6 +2,8 @@
 // This file only talks to window.Blazium and POST /blazium/token.
 
 var LibraryBlaziumGames = {
+    $BlaziumGamesCalls: {next: 1, done: {}},
+
     BlaziumGames_HasHost: function () {
         var host = (typeof window !== "undefined") ? window.Blazium : null;
         return (host && typeof host.godotCall === "function") ? 1 : 0;
@@ -20,6 +22,33 @@ var LibraryBlaziumGames = {
                 text = "{\"ok\":false,\"error\":{\"code\":\"TIMEOUT\",\"message\":\"the host did not answer\",\"retryable\":true}}";
             }
         }
+        var size = lengthBytesUTF8(text) + 1;
+        var out = _malloc(size);
+        stringToUTF8(text, out, size);
+        return out;
+    },
+
+    // The page answers after a network call. Start one, then ask for its answer each frame.
+    BlaziumGames_Start__deps: ["$BlaziumGamesCalls"],
+    BlaziumGames_Start: function (methodPtr, paramsPtr) {
+        var host = (typeof window !== "undefined") ? window.Blazium : null;
+        if (!host || typeof host.godotCall !== "function") {
+            return 0;
+        }
+        var id = BlaziumGamesCalls.next++;
+        host.godotCall(UTF8ToString(methodPtr), UTF8ToString(paramsPtr), function (json) {
+            BlaziumGamesCalls.done[id] = json || "{\"ok\":false,\"error\":{\"code\":\"SERVER_ERROR\",\"message\":\"the page gave no answer\",\"retryable\":true}}";
+        });
+        return id;
+    },
+
+    BlaziumGames_Result__deps: ["$BlaziumGamesCalls"],
+    BlaziumGames_Result: function (id) {
+        var text = BlaziumGamesCalls.done[id];
+        if (text === undefined) {
+            return 0;
+        }
+        delete BlaziumGamesCalls.done[id];
         var size = lengthBytesUTF8(text) + 1;
         var out = _malloc(size);
         stringToUTF8(text, out, size);
