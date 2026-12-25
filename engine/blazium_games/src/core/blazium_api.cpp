@@ -2553,9 +2553,6 @@ Result Client::report_bug(const CallInput& in, Host* host) {
     part("os", os);
     part("arch", arch);
     part("log", log);
-    if (session_active_ && consent_allows_tracking()) {
-        part("session_id", session_id_);
-    }
     if (debug_build_) {
         part("debug_build", "true");
     }
