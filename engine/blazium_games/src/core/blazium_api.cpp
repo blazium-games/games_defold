@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <random>
 #include <set>
 #include <sstream>
@@ -50,6 +51,7 @@ constexpr Spec kSpecs[] = {
     {"games", "merge_status", WebPolicy::Unsupported, ""},
     {"games", "sign_in_with_steam_ticket", WebPolicy::Unsupported, ""},
     {"games", "report_bug", WebPolicy::Call, "bugs.report"},
+    {"games", "bug_report_result", WebPolicy::Local, ""},
     {"games", "bug_notices", WebPolicy::Call, "bugs.notices"},
     {"games", "ack_bug_notices", WebPolicy::Call, "bugs.ack"},
     {"games", "ownership", WebPolicy::Call, "player.ownership"},
@@ -182,7 +184,7 @@ const char* kRequired[] = {
     "games.adopt_bridge_session", "games.start_login", "games.cancel_login", "games.session_expiry",
     "games.is_signed_in", "games.refresh_session", "games.restore_session_from", "games.restore_session",
     "games.logout", "games.request_chat_token", "games.merge_status", "games.sign_in_with_steam_ticket",
-    "games.report_bug", "games.bug_notices", "games.ack_bug_notices", "games.ownership", "games.progress",
+    "games.report_bug", "games.bug_report_result", "games.bug_notices", "games.ack_bug_notices", "games.ownership", "games.progress",
     "games.set_presence", "games.patch_notices", "games.ack_patch_notices", "games.transfer_item",
     "games.socket_item", "games.unsocket_item", "games.set_item_stats", "games.use_item",
     "games.unlock_achievement", "games.set_stat", "games.record_event", "games.queue_event",
@@ -2019,6 +2021,35 @@ void* native_symbol(const char* name) {
 #endif
 }
 
+// The library names its functions in its own way and takes separate arguments, so the calls for bug
+// reports are written out. "" means this library does not have the function.
+std::string native_bug_report(const std::string& message, const std::string& version, const std::string& os,
+                              const std::string& arch, const std::string& log, const std::string& build,
+                              const std::string& shot, bool& sent_files) {
+    using Full = const char* (*)(const char*, const char*, const char*, const char*, const char*, const char*, const char*);
+    using Short = const char* (*)(const char*, const char*, const char*, const char*, const char*);
+    sent_files = false;
+    const char* text = nullptr;
+    if (auto fn = reinterpret_cast<Full>(native_symbol("BlaziumAPI_ReportInGameBug"))) {
+        sent_files = true;
+        text = fn(message.c_str(), version.c_str(), os.c_str(), arch.c_str(), log.c_str(), build.c_str(), shot.c_str());
+    } else if (auto old = reinterpret_cast<Short>(native_symbol("BlaziumAPI_ReportBug"))) {
+        text = old(message.c_str(), version.c_str(), os.c_str(), arch.c_str(), log.c_str());
+    }
+    return text ? text : "";
+}
+
+Result native_answer(const std::string& text) {
+    const auto pairs = parse_top_level_object(text);
+    bool ok = true;
+    if (find_bool_field(pairs, "ok", ok) && !ok) {
+        const std::string code = find_string_field(pairs, "code");
+        const std::string error = find_string_field(pairs, "error");
+        return fail(code.empty() ? "request_failed" : code, error.empty() ? "the launcher refused the request" : error);
+    }
+    return ok_data(text.empty() ? "{}" : text);
+}
+
 Result call_native(const CallInput& in) {
     if (native_symbol("BlaziumAPI_InitFlat") == nullptr && native_symbol("BlaziumAPI_StartLogin") == nullptr) {
         static bool loaded = false;
@@ -2053,6 +2084,22 @@ Result call_native(const CallInput& in) {
     const std::string symbol = std::string("BlaziumAPI_") + in.name;
     using Str0 = const char* (*)();
     using Str1 = const char* (*)(const char*);
+    if (in.name == "bug_notices") {
+        if (auto fn = reinterpret_cast<Str0>(native_symbol("BlaziumAPI_BugNotices"))) {
+            const char* text = fn();
+            return native_answer(text ? text : "");
+        }
+        return fail("library_too_old", "BlaziumAPI_BugNotices is missing");
+    }
+    if (in.name == "ack_bug_notices") {
+        if (auto fn = reinterpret_cast<Str1>(native_symbol("BlaziumAPI_AckBugNotices"))) {
+            std::string uids;
+            find_raw_field(parse_top_level_object(in.args_json), "uids", uids);
+            const char* text = fn(uids.c_str());
+            return native_answer(text ? text : "");
+        }
+        return fail("library_too_old", "BlaziumAPI_AckBugNotices is missing");
+    }
     if (auto fn = reinterpret_cast<Str1>(native_symbol(symbol.c_str()))) {
         const char* text = fn(in.args_json.c_str());
         if (text == nullptr) {
@@ -2147,6 +2194,10 @@ Result Client::connect_dispatch(const CallInput& in) {
         if (!token.empty()) {
             connect_jwt_ = token;
         }
+        const std::string game = field(in.args_json, "game_uid");
+        if (!game.empty()) {
+            connect_game_uid_ = game;
+        }
         return ok_data(connect_jwt_.empty() ? "{}" : std::string("{\"jwt\":\"") + connect_jwt_ + "\"}");
     }
     if (in.table == "games" && in.name == "export_session") {
@@ -2180,7 +2231,7 @@ Result Client::connect_dispatch(const CallInput& in) {
         return ok_data(response.body.empty() ? "{}" : response.body);
     }
     const std::string api = "https://api.blazium.online/api/v1";
-    const std::string game = connect_game_uid_;
+    const std::string game = game_uid();
     std::string method = "POST";
     std::string url;
     std::string body = in.args_json;
@@ -2197,8 +2248,6 @@ Result Client::connect_dispatch(const CallInput& in) {
         body.clear();
     } else if (in.name == "unlock_achievement" || in.name == "set_stat") {
         url = api + "/private/player/progress";
-    } else if (in.name == "report_bug") {
-        url = api + "/games/" + game + "/bugs";
     } else if (in.name == "bug_notices") {
         method = "GET";
         url = api + "/games/" + game + "/bugs/notices";
@@ -2235,10 +2284,334 @@ Result Client::connect_dispatch(const CallInput& in) {
 #endif
 }
 
+Result page_answer(const std::string& text) {
+    const auto pairs = parse_top_level_object(text);
+    bool ok = false;
+    if (find_bool_field(pairs, "ok", ok) && ok) {
+        return ok_data(text);
+    }
+    std::string error;
+    find_raw_field(pairs, "error", error);
+    const auto detail = parse_top_level_object(error);
+    const std::string code = find_string_field(detail, "code");
+    std::string message = find_string_field(detail, "message");
+    if (message.empty()) {
+        message = text.empty() ? "window.Blazium is not available" : text;
+    }
+    bool retryable = false;
+    find_bool_field(detail, "retryable", retryable);
+    return fail(code.empty() ? "NO_HOST" : code, message, retryable);
+}
+
+struct BugReport {
+    std::mutex lock;
+    std::string id;
+    std::string state = "sending"; // sending, sent or failed
+    std::string bug_uid;
+    std::string code;
+    std::string message;
+    std::string missing; // reason the screenshot was left out, or ""
+    bool retryable = false;
+
+    void finish(int status, const std::string& body) {
+        const auto pairs = parse_top_level_object(body);
+        std::string data;
+        const bool wrapped = find_raw_field(pairs, "data", data) && !data.empty() && data[0] == '{';
+        const std::string uid = find_string_field(wrapped ? parse_top_level_object(data) : pairs, "bug_uid");
+        std::lock_guard<std::mutex> hold(lock);
+        if (status >= 200 && status < 300) {
+            state = "sent";
+            bug_uid = uid;
+            return;
+        }
+        state = "failed";
+        retryable = status == 0 || status == 429 || status >= 500;
+        code = status == 0 ? "NETWORK" : "http_" + std::to_string(status);
+        std::string error;
+        find_raw_field(pairs, "error", error);
+        message = !error.empty() && error[0] == '{' ? find_string_field(parse_top_level_object(error), "message") : unquote_json_string(error);
+        if (message.empty()) {
+            message = status == 0 ? "the service could not be reached" : "the report was refused";
+        }
+    }
+
+    void finish(const Result& result) {
+        if (result.ok) {
+            finish(200, result.data_json);
+            return;
+        }
+        std::lock_guard<std::mutex> hold(lock);
+        state = "failed";
+        code = result.code;
+        message = result.message;
+        retryable = result.retryable;
+    }
+
+    std::string json() {
+        std::lock_guard<std::mutex> hold(lock);
+        std::string out = "{\"state\":" + json_quote(state) + ",\"pending\":" + (state == "sending" ? "true" : "false") +
+                          ",\"report_id\":" + json_quote(id);
+        if (state == "sent") {
+            out += ",\"bug_uid\":" + json_quote(bug_uid);
+        }
+        if (state == "failed") {
+            out += ",\"code\":" + json_quote(code) + ",\"message\":" + json_quote(message) +
+                   ",\"retryable\":" + (retryable ? "true" : "false");
+        }
+        out += ",\"screenshot_missing\":" + json_quote(missing);
+        return out + "}";
+    }
+};
+
+namespace {
+
+constexpr size_t kMaxBugMessage = 4000;
+constexpr size_t kMaxBugLog = 512 * 1024;
+
+size_t count_characters(const std::string& text) {
+    size_t count = 0;
+    for (unsigned char c : text) {
+        count += (c & 0xC0) != 0x80 ? 1 : 0;
+    }
+    return count;
+}
+
+// Keeps the end of a log: from its first whole line, or from its first whole character.
+std::string log_end(const std::string& log) {
+    if (log.size() <= kMaxBugLog) {
+        return log;
+    }
+    size_t at = log.size() - kMaxBugLog;
+    const size_t line = log.find('\n', at);
+    if (line != std::string::npos && line + 1 < log.size()) {
+        return log.substr(line + 1);
+    }
+    while (at < log.size() && (static_cast<unsigned char>(log[at]) & 0xC0) == 0x80) {
+        ++at;
+    }
+    return log.substr(at);
+}
+
+std::string base64(const std::string& in) {
+    static const char* table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((in.size() + 2) / 3 * 4);
+    for (size_t i = 0; i < in.size(); i += 3) {
+        const size_t left = in.size() - i;
+        const uint32_t v = (static_cast<uint32_t>(static_cast<unsigned char>(in[i])) << 16) |
+                           (left > 1 ? static_cast<uint32_t>(static_cast<unsigned char>(in[i + 1])) << 8 : 0u) |
+                           (left > 2 ? static_cast<uint32_t>(static_cast<unsigned char>(in[i + 2])) : 0u);
+        out += table[(v >> 18) & 63];
+        out += table[(v >> 12) & 63];
+        out += left > 1 ? table[(v >> 6) & 63] : '=';
+        out += left > 2 ? table[v & 63] : '=';
+    }
+    return out;
+}
+
+// Reads a PNG, JPEG or WebP. type stays "" and reason says why when it cannot be sent.
+std::string read_picture(const std::string& path, size_t most, std::string& type, std::string& reason) {
+    std::error_code error;
+    const std::filesystem::path file = std::filesystem::u8path(path);
+    const auto size = std::filesystem::file_size(file, error);
+    if (error) {
+        reason = "the file could not be read";
+        return "";
+    }
+    if (size > most) {
+        reason = "the file is larger than " + std::to_string(most / (1024 * 1024)) + " MiB";
+        return "";
+    }
+    std::ifstream stream(file, std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    if (bytes.compare(0, 8, "\x89PNG\r\n\x1a\n") == 0) {
+        type = "png";
+    } else if (bytes.compare(0, 3, "\xff\xd8\xff") == 0) {
+        type = "jpeg";
+    } else if (bytes.size() >= 12 && bytes.compare(0, 4, "RIFF") == 0 && bytes.compare(8, 4, "WEBP") == 0) {
+        type = "webp";
+    } else {
+        reason = "the file is not a PNG, JPEG or WebP";
+        return "";
+    }
+    return bytes;
+}
+
+bool valid_send_key(const std::string& key) {
+    if (key.size() < 16 || key.size() > 128) {
+        return false;
+    }
+    for (unsigned char c : key) {
+        if (!std::isalnum(c) && c != '.' && c != '_' && c != ':' && c != '-') {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+void Client::set_http(HttpStart http) {
+    http_ = std::move(http);
+}
+
+// Sends one report: through the page in the browser, through the launcher when the library is ready,
+// and otherwise to the service. The service takes it from a signed-in player, or from anybody with the
+// game's app id and build id.
+Result Client::report_bug(const CallInput& in, Host* host) {
+    const auto args = parse_top_level_object(in.args_json);
+    const std::string message = trim(find_string_field(args, "message"));
+    if (message.empty() || count_characters(message) > kMaxBugMessage) {
+        return fail("BAD_REQUEST", "message is required (up to 4000 characters)");
+    }
+    if (bug_) {
+        std::lock_guard<std::mutex> hold(bug_->lock);
+        if (bug_->state == "sending") {
+            return fail("BUSY", "the last report is still being sent", true);
+        }
+    }
+    const std::string log = log_end(find_string_field(args, "log"));
+    std::string os = find_string_field(args, "os");
+    if (os.empty()) {
+        os = current_platform();
+    }
+    std::string build = find_string_field(args, "build_id");
+    if (build.empty()) {
+        build = build_id_;
+    }
+    std::string version = find_string_field(args, "client_version");
+    if (version.empty()) {
+        version = app_version_;
+    }
+    const std::string arch = find_string_field(args, "arch");
+    const std::string shot = find_string_field(args, "screenshot_path");
+    const std::string given = find_string_field(args, "report_id");
+
+    auto report = std::make_shared<BugReport>();
+    report->id = valid_send_key(given) ? given : new_random_hex32();
+    auto answer = [&]() {
+        {
+            std::lock_guard<std::mutex> hold(report->lock);
+            if (report->state == "failed") {
+                return fail(report->code, report->message, report->retryable);
+            }
+        }
+        return ok_data(report->json());
+    };
+
+    if (in.web) {
+        std::string type;
+        const std::string picture = shot.empty() ? "" : read_picture(shot, 2 * 1024 * 1024, type, report->missing);
+        std::string body = "{\"message\":" + json_quote(message) + ",\"log\":" + json_quote(log) + ",\"engine\":\"defold\"" +
+                           ",\"report_id\":" + json_quote(report->id) + ",\"build_id\":" + json_quote(build);
+        if (!picture.empty()) {
+            body += ",\"screenshot\":\"data:image/" + type + ";base64," + base64(picture) + "\"";
+        }
+        const int id = host->godot_start("bugs.report", body + "}");
+        if (id == 0) {
+            return fail("NO_HOST", "window.Blazium is not available");
+        }
+        bug_ = report;
+        bug_call_ = id;
+        return answer();
+    }
+
+    bug_call_ = 0;
+    if (native_ready_) {
+        bool files = false;
+        const std::string text = native_bug_report(message, version, os, arch, log, build, shot, files);
+        const Result sent = native_answer(text);
+        // No answer means the library has no such function. standalone_unsupported means it runs without
+        // the launcher. Nothing was sent then, so the service gets the report below.
+        if (!text.empty() && (sent.ok || sent.code.find("standalone_unsupported") == std::string::npos)) {
+            if (!shot.empty() && !files) {
+                report->missing = "this blazium_api library cannot send a picture";
+            }
+            report->finish(sent);
+            bug_ = report;
+            return answer();
+        }
+    }
+
+    const bool signed_in = !connect_jwt_.empty() && !game_uid().empty();
+    if (!signed_in && (game_uid().empty() || build.empty())) {
+        return fail("BAD_REQUEST", "call configure_analytics with app_id and build_id, or sign in, before report_bug");
+    }
+    std::string type;
+    const std::string picture = shot.empty() ? "" : read_picture(shot, (signed_in ? 32 : 2) * 1024 * 1024, type, report->missing);
+
+    const std::string boundary = "blazium-" + new_random_hex32();
+    HttpRequest request;
+    request.method = "POST";
+    auto part = [&](const char* name, const std::string& value) {
+        if (!value.empty()) {
+            request.body += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value + "\r\n";
+        }
+    };
+    part("message", message);
+    part("client_version", version);
+    part("os", os);
+    part("arch", arch);
+    part("log", log);
+    if (debug_build_) {
+        part("debug_build", "true");
+    }
+    if (!picture.empty()) {
+        request.body += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"screenshot\"; filename=\"screenshot." + type +
+                        "\"\r\nContent-Type: image/" + type + "\r\n\r\n" + picture + "\r\n";
+    }
+    request.body += "--" + boundary + "--\r\n";
+    request.headers["Content-Type"] = "multipart/form-data; boundary=" + boundary;
+    request.headers["Accept"] = "application/json";
+    request.headers["X-App-Id"] = game_uid();
+    if (!build.empty()) {
+        request.headers["X-Build-Id"] = build;
+    }
+    request.idempotency_key = report->id;
+    const std::string api = "https://api.blazium.online/api/v1";
+    if (signed_in) {
+        request.url = api + "/games/" + game_uid() + "/bugs";
+        request.authorization = "Bearer " + connect_jwt_;
+    } else {
+        request.url = api + "/public/bugs";
+    }
+    bug_ = report;
+    if (http_) {
+        if (!http_(request, [report](const HttpResponse& response) { report->finish(response.status, response.body); })) {
+            report->finish(0, "");
+        }
+    } else {
+        const HttpResponse response = send_(request);
+        report->finish(response.status, response.status == 0 ? "" : response.body);
+    }
+    return answer();
+}
+
+Result Client::bug_report_result(Host* host) {
+    if (!bug_) {
+        return ok_data("{\"state\":\"none\",\"pending\":false}");
+    }
+    Result page;
+    if (bug_call_ != 0 && host != nullptr && host->godot_result(bug_call_, page)) {
+        bug_call_ = 0;
+        bug_->finish(page);
+    }
+    return ok_data(bug_->json());
+}
+
 Result Client::call(const CallInput& in, Host* host) {
     const Spec* spec = find_spec(in.table, in.name);
     if (spec == nullptr) {
         return fail("BAD_REQUEST", "unknown method");
+    }
+    if (in.table == "games" && in.name == "report_bug") {
+        if (in.web && (host == nullptr || !host->has_blazium())) {
+            return fail("NO_HOST", "window.Blazium is not available");
+        }
+        return report_bug(in, host);
+    }
+    if (in.table == "games" && in.name == "bug_report_result") {
+        return bug_report_result(host);
     }
     if (in.table == "service" && in.name == "call_service") {
         const std::string method = field(in.args_json, "method");
@@ -2423,7 +2796,13 @@ Result Client::call(const CallInput& in, Host* host) {
                 return connected;
             }
         }
-        return call_native(in);
+        const Result native = call_native(in);
+        if (in.table == "games" && in.name == "init") {
+            native_ready_ = native.ok;
+        } else if (in.table == "games" && in.name == "shutdown") {
+            native_ready_ = false;
+        }
+        return native;
     }
     if (in.name == "forget_scoped_tokens" || in.name == "cancel_login") {
         tokens_.forget();

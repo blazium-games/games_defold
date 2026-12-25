@@ -2,6 +2,8 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -530,6 +532,130 @@ int main() {
         std::filesystem::remove_all(dir_a, ec);
         std::filesystem::remove_all(dir_b, ec);
         std::filesystem::remove_all(dir, ec);
+    }
+
+    // Bug reports.
+    {
+        const std::string app = "11111111-1111-4111-8111-111111111111";
+        const auto shot = std::filesystem::temp_directory_path() / ("blazium_shot_" + blazium::new_random_hex32() + ".png");
+        const std::string png = std::string("\x89PNG\r\n\x1a\n", 8) + std::string("a\0b", 3);
+        std::ofstream(shot, std::ios::binary) << png;
+        const std::string path = shot.generic_u8string();
+        std::vector<blazium::HttpRequest> sent;
+        blazium::HttpResponse reply;
+        reply.status = 201;
+        reply.body = "{\"data\":{\"bug_uid\":\"bug_1\",\"status\":\"open\"}}";
+        auto games = [](const std::string& name, const std::string& args) {
+            blazium::CallInput input;
+            input.table = "games";
+            input.name = name;
+            input.args_json = args;
+            return input;
+        };
+        auto has = [](const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; };
+
+        blazium::Client bugs([&](const blazium::HttpRequest& request) {
+            sent.push_back(request);
+            return reply;
+        });
+        expect(has(bugs.call(games("bug_report_result", "{}"), nullptr).data_json, "\"state\":\"none\""), "no report yet");
+        blazium::Result result = bugs.call(games("report_bug", "{\"message\":\"stuck\"}"), nullptr);
+        expect(!result.ok && result.code == "BAD_REQUEST" && sent.empty(), "a report needs the app id and build id");
+        bugs.call(games("configure_analytics", "{\"app_id\":\"" + app + "\",\"build_id\":\"build-7\",\"app_version\":\"1.2\"}"), nullptr);
+        expect(!bugs.call(games("report_bug", "{\"message\":\" \"}"), nullptr).ok, "a report needs a message");
+
+        // Nobody is signed in.
+        result = bugs.call(games("report_bug", "{\"message\":\"line one\\nline two\",\"log\":\"the log\",\"screenshot_path\":\"" + path + "\"}"), nullptr);
+        expect(result.ok && has(result.data_json, "\"bug_uid\":\"bug_1\"") && has(result.data_json, "\"screenshot_missing\":\"\""), "the report is stored");
+        expect(sent.size() == 1, "one request");
+        blazium::HttpRequest& first = sent.back();
+        expect(first.url == "https://api.blazium.online/api/v1/public/bugs" && first.authorization.empty(), "guest route");
+        expect(first.headers["X-App-Id"] == app && first.headers["X-Build-Id"] == "build-7", "app and build headers");
+        const std::string kind = first.headers["Content-Type"];
+        expect(has(kind, "multipart/form-data; boundary="), "a form");
+        const std::string boundary = kind.substr(kind.find('=') + 1);
+        expect(first.body.compare(0, boundary.size() + 4, "--" + boundary + "\r\n") == 0, "the form starts with its boundary");
+        expect(has(first.body, "\r\n--" + boundary + "--\r\n"), "the form ends");
+        expect(has(first.body, "name=\"message\"\r\n\r\nline one\nline two\r\n"), "the message keeps its lines");
+        expect(has(first.body, "name=\"log\"\r\n\r\nthe log\r\n") && has(first.body, "name=\"client_version\"\r\n\r\n1.2\r\n"), "log and version");
+        expect(has(first.body, "Content-Type: image/png\r\n\r\n" + png + "\r\n"), "the picture is sent as it is");
+        expect(first.idempotency_key.size() == 32, "a retry can be recognised");
+
+        // A picture that cannot be sent does not stop the report.
+        result = bugs.call(games("report_bug", "{\"message\":\"m\",\"screenshot_path\":\"/no/such.png\"}"), nullptr);
+        expect(result.ok && has(result.data_json, "\"screenshot_missing\":\"the file could not be read\""), "the game is told about the picture");
+        expect(!has(sent.back().body, "screenshot"), "no empty picture");
+
+        // The same report again.
+        reply.status = 503;
+        reply.body = "{\"error\":{\"code\":5030,\"message\":\"try later\"}}";
+        result = bugs.call(games("report_bug", "{\"message\":\"m\",\"report_id\":\"0123456789abcdef\"}"), nullptr);
+        expect(!result.ok && result.retryable && result.code == "http_503" && result.message == "try later", "the refusal is passed on");
+        expect(sent.back().idempotency_key == "0123456789abcdef", "the game may retry with its own id");
+        expect(has(bugs.call(games("bug_report_result", "{}"), nullptr).data_json, "\"report_id\":\"0123456789abcdef\""), "the id is there for a retry");
+        reply.status = 0;
+        result = bugs.call(games("report_bug", "{\"message\":\"m\"}"), nullptr);
+        expect(!result.ok && result.code == "NETWORK" && result.retryable, "no network");
+
+        // A player who is signed in.
+        reply.status = 200;
+        reply.body = "{\"data\":{\"bug_uid\":\"bug_2\"}}";
+        bugs.call(games("restore_session", "{\"token\":\"player-jwt\",\"game_uid\":\"" + app + "\"}"), nullptr);
+        result = bugs.call(games("report_bug", "{\"message\":\"m\"}"), nullptr);
+        expect(result.ok && has(result.data_json, "bug_2"), "stored for the player");
+        expect(sent.back().url == "https://api.blazium.online/api/v1/games/" + app + "/bugs" && sent.back().authorization == "Bearer player-jwt", "player route");
+
+        // With the engine's network threads the answer comes later.
+        std::function<void(const blazium::HttpResponse&)> finish;
+        bugs.set_http([&](const blazium::HttpRequest&, std::function<void(const blazium::HttpResponse&)> done) {
+            finish = std::move(done);
+            return true;
+        });
+        result = bugs.call(games("report_bug", "{\"message\":\"m\"}"), nullptr);
+        expect(result.ok && has(result.data_json, "\"pending\":true"), "the call returns at once");
+        expect(bugs.call(games("report_bug", "{\"message\":\"m\"}"), nullptr).code == "BUSY", "one report at a time");
+        finish(reply);
+        expect(has(bugs.call(games("bug_report_result", "{}"), nullptr).data_json, "\"bug_uid\":\"bug_2\""), "the answer can be read");
+        bugs.set_http([](const blazium::HttpRequest&, std::function<void(const blazium::HttpResponse&)>) { return false; });
+        expect(bugs.call(games("report_bug", "{\"message\":\"m\"}"), nullptr).code == "NETWORK", "a request that cannot start");
+
+        // In the browser.
+        class LaterHost : public FakeHost {
+        public:
+            std::string params;
+            std::string answer;
+            int godot_start(const std::string& method, const std::string& params_json) override {
+                last_method = method;
+                params = params_json;
+                return 5;
+            }
+            bool godot_result(int id, blazium::Result& out) override {
+                if (id != 5 || answer.empty()) {
+                    return false;
+                }
+                out = blazium::page_answer(answer);
+                return true;
+            }
+        } page;
+        blazium::CallInput web = games("report_bug", "{\"message\":\"say \\\"hi\\\"\",\"report_id\":\"0123456789abcdef\",\"build_id\":\"b-1\",\"screenshot_path\":\"" + path + "\"}");
+        web.web = true;
+        blazium::CallInput ask = games("bug_report_result", "{}");
+        ask.web = true;
+        blazium::Client browser;
+        result = browser.call(web, &page);
+        expect(result.ok && has(result.data_json, "\"pending\":true") && page.last_method == "bugs.report", "the page is asked");
+        expect(has(page.params, "\"message\":\"say \\\"hi\\\"\"") && has(page.params, "\"screenshot\":\"data:image/png;base64,iVBORw0KGgphAGI=\""), "message and picture for the page");
+        expect(has(page.params, "\"report_id\":\"0123456789abcdef\"") && has(page.params, "\"build_id\":\"b-1\""), "the page gets the report id and the build");
+        expect(has(browser.call(ask, &page).data_json, "\"state\":\"sending\""), "the page has not answered");
+        page.answer = "{\"ok\":true,\"data\":{\"ok\":true,\"bug_uid\":\"bug_3\"}}";
+        expect(has(browser.call(ask, &page).data_json, "\"bug_uid\":\"bug_3\""), "the real answer, not a timeout");
+        browser.call(web, &page);
+        page.answer = "{\"ok\":false,\"error\":{\"code\":\"FEATURE_OFF\",\"message\":\"off\",\"retryable\":false}}";
+        expect(has(browser.call(ask, &page).data_json, "\"code\":\"FEATURE_OFF\""), "the page's own reason");
+        page.present = false;
+        expect(browser.call(web, &page).code == "NO_HOST", "no page");
+        std::error_code ignored;
+        std::filesystem::remove(shot, ignored);
     }
 
     if (g_failures != 0) {

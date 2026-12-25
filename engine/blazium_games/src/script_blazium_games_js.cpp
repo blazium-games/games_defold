@@ -17,6 +17,8 @@
 extern "C" {
 int BlaziumGames_HasHost();
 char* BlaziumGames_Call(const char* method, const char* params);
+int BlaziumGames_Start(const char* method, const char* params);
+char* BlaziumGames_Result(int id);
 char* BlaziumGames_Token(const char* url, const char* audience);
 void BlaziumGames_Listen(void (*callback)(const char* name, const char* json));
 }
@@ -35,25 +37,28 @@ public:
     blazium::Result godot_call(const std::string& method, const std::string& params_json) override {
         return Parse(BlaziumGames_Call(method.c_str(), params_json.c_str()));
     }
+    int godot_start(const std::string& method, const std::string& params_json) override {
+        return BlaziumGames_Start(method.c_str(), params_json.c_str());
+    }
+    bool godot_result(int id, blazium::Result& out) override {
+        char* text = BlaziumGames_Result(id);
+        if (text == 0) {
+            return false;
+        }
+        out = Parse(text);
+        return true;
+    }
     blazium::Result post_token(const std::string& url, const std::string& audience) override {
         return Parse(BlaziumGames_Token(url.c_str(), audience.c_str()));
     }
 
 private:
     static blazium::Result Parse(char* text) {
-        blazium::Result result;
         const std::string body = text ? text : "";
         if (text != 0) {
             std::free(text);
         }
-        result.ok = body.find("\"ok\":true") != std::string::npos || body.find("\"ok\": true") != std::string::npos;
-        if (result.ok) {
-            result.data_json = body;
-        } else {
-            result.code = "NO_HOST";
-            result.message = body.empty() ? "window.Blazium is not available" : body;
-        }
-        return result;
+        return blazium::page_answer(body);
     }
 };
 
