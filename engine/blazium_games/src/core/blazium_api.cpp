@@ -66,12 +66,15 @@ constexpr Spec kSpecs[] = {
     {"games", "use_item", WebPolicy::Unsupported, ""},
     {"games", "unlock_achievement", WebPolicy::Call, "player.achievement"},
     {"games", "set_stat", WebPolicy::Call, "player.stat"},
-    {"games", "record_event", WebPolicy::Call, "player.event"},
+    {"games", "record_event", WebPolicy::Call, "analytics.track"},
     {"games", "queue_event", WebPolicy::Call, "analytics.track"},
     {"games", "flush_events", WebPolicy::Call, "analytics.flush"},
     {"games", "device_uid", WebPolicy::Local, ""},
-    {"games", "record_standard_events", WebPolicy::Call, "player.events"},
-    {"games", "record_standard_batch", WebPolicy::Call, "player.events"},
+    {"games", "record_standard_events", WebPolicy::Call, "analytics.track"},
+    {"games", "record_standard_batch", WebPolicy::Call, "analytics.track"},
+    {"games", "boot_ok", WebPolicy::Call, "analytics.track"},
+    {"games", "first_input", WebPolicy::Call, "analytics.track"},
+    {"games", "quit", WebPolicy::Call, "analytics.track"},
     {"games", "configure_analytics", WebPolicy::Call, "analytics.configure"},
     {"games", "track", WebPolicy::Call, "analytics.track"},
     {"games", "level_start", WebPolicy::Call, "analytics.levelStart"},
@@ -186,6 +189,7 @@ const char* kRequired[] = {
     "games.socket_item", "games.unsocket_item", "games.set_item_stats", "games.use_item",
     "games.unlock_achievement", "games.set_stat", "games.record_event", "games.queue_event",
     "games.flush_events", "games.device_uid", "games.record_standard_events", "games.record_standard_batch",
+    "games.boot_ok", "games.first_input", "games.quit",
     "games.configure_analytics", "games.track", "games.level_start", "games.level_complete", "games.level_fail",
     "games.currency_earned", "games.currency_spent", "games.item_acquired", "games.item_used",
     "games.match_start", "games.match_end", "games.tutorial_step", "games.ui_action",
@@ -561,7 +565,8 @@ bool is_launch_event(const std::string& name) {
 }
 
 int event_priority(const std::string& name) {
-    if (name == "session_start" || name == "session_end" || name == "purchase") {
+    if (name == "session_start" || name == "session_end" || name == "boot_ok" ||
+        name == "first_input" || name == "quit" || name == "purchase") {
         return 3;
     }
     if (name == "level_start" || name == "level_complete" || name == "level_fail" ||
@@ -574,19 +579,102 @@ int event_priority(const std::string& name) {
     return 1;
 }
 
+bool is_standard_launch_milestone(const std::string& name) {
+    return name == "session_start" || name == "boot_ok" || name == "first_input" ||
+           name == "session_end" || name == "quit";
+}
+
 bool is_analytics_method(const std::string& table, const std::string& name) {
     if (table != "games") {
         return false;
     }
-    return name == "configure_analytics" || name == "queue_event" || name == "flush_events" ||
-           name == "flush" || name == "track" || name == "level_start" || name == "level_complete" ||
-           name == "level_fail" || name == "currency_earned" || name == "currency_spent" ||
+    return name == "configure_analytics" || name == "record_event" || name == "queue_event" ||
+           name == "record_standard_events" || name == "record_standard_batch" ||
+           name == "boot_ok" || name == "first_input" || name == "quit" ||
+           name == "flush_events" || name == "flush" || name == "track" ||
+           name == "level_start" || name == "level_complete" || name == "level_fail" ||
+           name == "currency_earned" || name == "currency_spent" ||
            name == "item_acquired" || name == "item_used" || name == "match_start" || name == "match_end" ||
            name == "tutorial_step" || name == "ui_action" || name == "purchase" || name == "ad_event" ||
            name == "error_event" || name == "screen" || name == "set_global_fields" ||
            name == "set_player_group" || name == "start_session" || name == "end_session" ||
            name == "set_consent" || name == "reset_install_id" || name == "delete_my_data" ||
            name == "analytics_state" || name == "device_uid";
+}
+
+std::string unescape_json_string(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\\' && i + 1 < raw.size()) {
+            char e = raw[++i];
+            switch (e) {
+            case '"': out += '"'; break;
+            case '\\': out += '\\'; break;
+            case '/': out += '/'; break;
+            case 'n': out += '\n'; break;
+            case 'r': out += '\r'; break;
+            case 't': out += '\t'; break;
+            default: out += e; break;
+            }
+            continue;
+        }
+        out += raw[i];
+    }
+    return out;
+}
+
+std::vector<std::string> split_json_array_items(const std::string& json_arr) {
+    std::vector<std::string> items;
+    const size_t open = json_arr.find('[');
+    if (open == std::string::npos) {
+        return items;
+    }
+    size_t i = open + 1;
+    while (i < json_arr.size()) {
+        while (i < json_arr.size() && (json_arr[i] == ' ' || json_arr[i] == '\t' || json_arr[i] == '\r' ||
+                                       json_arr[i] == '\n' || json_arr[i] == ',')) {
+            ++i;
+        }
+        if (i >= json_arr.size() || json_arr[i] == ']') {
+            break;
+        }
+        const size_t start = i;
+        int depth = 0;
+        bool in_str = false;
+        while (i < json_arr.size()) {
+            const char c = json_arr[i];
+            if (in_str) {
+                if (c == '\\' && i + 1 < json_arr.size()) {
+                    i += 2;
+                    continue;
+                }
+                if (c == '"') {
+                    in_str = false;
+                }
+                ++i;
+                continue;
+            }
+            if (c == '"') {
+                in_str = true;
+            } else if (c == '{' || c == '[') {
+                ++depth;
+            } else if (c == '}' || c == ']') {
+                if (depth == 0) {
+                    break;
+                }
+                --depth;
+            } else if (c == ',' && depth == 0) {
+                break;
+            }
+            ++i;
+        }
+        const std::string item = trim(json_arr.substr(start, i - start));
+        if (!item.empty()) {
+            items.push_back(item);
+        }
+    }
+    return items;
 }
 
 std::vector<int> parse_rejected_indices(const std::string& response_body) {
@@ -1557,14 +1645,127 @@ Result Client::analytics_dispatch(const CallInput& in) {
         session_active_ = false;
         total_playtime_seconds_ += secs;
         save_state_to_disk();
-        return enqueue_analytics_event("session_end", {{"seconds", std::to_string(secs)}}, "", now_sec);
+        const Result ended = enqueue_analytics_event("session_end", {{"seconds", std::to_string(secs)}}, "", now_sec);
+        const std::string reason = to_lower(trim(find_string_field(pairs, "reason")));
+        bool emit_quit = (reason == "quit");
+        find_bool_field(pairs, "quit", emit_quit);
+        if (ended.ok && emit_quit) {
+            enqueue_analytics_event("quit", {}, "", now_sec);
+        }
+        return ended;
+    }
+
+    if (in.name == "boot_ok" || in.name == "first_input") {
+        int64_t ms = 0;
+        find_int64_field(pairs, "ms", ms);
+        ms = std::max<int64_t>(0, std::min<int64_t>(600000, ms));
+        return enqueue_analytics_event(in.name, {{"ms", std::to_string(ms)}}, "", now_sec);
+    }
+
+    if (in.name == "quit") {
+        return enqueue_analytics_event("quit", {}, "", now_sec);
+    }
+
+    if (in.name == "record_standard_events") {
+        const std::string bid = trim(find_string_field(pairs, "build_id"));
+        if (!bid.empty() && build_id_.empty()) {
+            build_id_ = bid;
+        }
+        // Ignore any caller-supplied placeholder device names ("sdk"/"launcher"); the queue uses
+        // the real per-game consented install_id (or anonymous=true when consent is not granted).
+        std::string ev = to_lower(trim(find_string_field(pairs, "event")));
+        if (ev.empty()) {
+            ev = to_lower(trim(find_string_field(pairs, "event_name")));
+        }
+        if (ev.empty()) {
+            ev = "session_start";
+        }
+        if (!is_standard_launch_milestone(ev)) {
+            return fail("BAD_REQUEST", "choose a launch event (session_start, boot_ok, first_input, session_end, quit)");
+        }
+        std::vector<std::pair<std::string, std::string>> typed;
+        if (ev == "boot_ok" || ev == "first_input") {
+            int64_t ms = 0;
+            find_int64_field(pairs, "ms", ms);
+            ms = std::max<int64_t>(0, std::min<int64_t>(600000, ms));
+            typed.emplace_back("ms", std::to_string(ms));
+        } else if (ev == "session_end") {
+            int64_t secs = 0;
+            if (!find_int64_field(pairs, "seconds", secs)) {
+                secs = session_started_sec_ > 0 ? std::max<int64_t>(0, now_sec - session_started_sec_) : 0;
+            }
+            secs = std::max<int64_t>(0, std::min<int64_t>(86400, secs));
+            typed.emplace_back("seconds", std::to_string(secs));
+        } else if (ev == "session_start" && !session_active_) {
+            session_active_ = true;
+            session_started_sec_ = now_sec;
+            ++session_count_;
+            save_state_to_disk();
+        }
+        return enqueue_analytics_event(ev, typed, "", now_sec);
+    }
+
+    if (in.name == "record_standard_batch") {
+        const std::string bid = trim(find_string_field(pairs, "build_id"));
+        if (!bid.empty() && build_id_.empty()) {
+            build_id_ = bid;
+        }
+        std::string arr_raw;
+        if (!find_raw_field(pairs, "events", arr_raw)) {
+            return fail("BAD_REQUEST", "events array is required");
+        }
+        const auto items = split_json_array_items(arr_raw);
+        if (items.empty() || items.size() > kMaxBatchEvents) {
+            return fail("BAD_REQUEST", "events must contain 1 to 100 launch events");
+        }
+        size_t queued = 0;
+        for (const auto& item : items) {
+            std::string ev;
+            std::vector<std::pair<std::string, std::string>> typed;
+            if (item.size() >= 2 && item.front() == '"' && item.back() == '"') {
+                ev = to_lower(trim(unescape_json_string(item.substr(1, item.size() - 2))));
+            } else if (!item.empty() && item.front() == '{') {
+                const auto obj = parse_top_level_object(item);
+                ev = to_lower(trim(find_string_field(obj, "event")));
+                if (ev == "boot_ok" || ev == "first_input") {
+                    int64_t ms = 0;
+                    find_int64_field(obj, "ms", ms);
+                    ms = std::max<int64_t>(0, std::min<int64_t>(600000, ms));
+                    typed.emplace_back("ms", std::to_string(ms));
+                } else if (ev == "session_end") {
+                    int64_t secs = 0;
+                    if (!find_int64_field(obj, "seconds", secs)) {
+                        secs = session_started_sec_ > 0 ? std::max<int64_t>(0, now_sec - session_started_sec_) : 0;
+                    }
+                    secs = std::max<int64_t>(0, std::min<int64_t>(86400, secs));
+                    typed.emplace_back("seconds", std::to_string(secs));
+                }
+            }
+            if (!is_standard_launch_milestone(ev)) {
+                return fail("BAD_REQUEST", "choose launch events only (session_start, boot_ok, first_input, session_end, quit)");
+            }
+            if ((ev == "boot_ok" || ev == "first_input") && typed.empty()) {
+                typed.emplace_back("ms", "0");
+            } else if (ev == "session_end" && typed.empty()) {
+                const int64_t secs = session_started_sec_ > 0 ? std::max<int64_t>(0, std::min<int64_t>(86400, now_sec - session_started_sec_)) : 0;
+                typed.emplace_back("seconds", std::to_string(secs));
+            }
+            const Result r = enqueue_analytics_event(ev, typed, "", now_sec);
+            if (!r.ok) {
+                return r;
+            }
+            ++queued;
+        }
+        std::ostringstream ss;
+        ss << "{\"queued\":" << queued << ",\"queue_size\":" << queue_.size() << "}";
+        return ok_data(ss.str());
     }
 
     if (in.name == "flush" || in.name == "flush_events") {
         return flush_analytics_queue(now_ms, true);
     }
 
-    if (in.name == "queue_event" || in.name == "track") {
+    if (in.name == "record_event" || in.name == "queue_event" || in.name == "track") {
         std::string ev_name = to_lower(trim(find_string_field(pairs, "name")));
         if (ev_name.empty()) {
             ev_name = to_lower(trim(find_string_field(pairs, "event")));
@@ -2045,8 +2246,7 @@ Result Client::connect_dispatch(const CallInput& in) {
         method = "GET";
         url = api + "/private/player/progress?game_id=" + game;
         body.clear();
-    } else if (in.name == "unlock_achievement" || in.name == "set_stat" || in.name == "record_event" ||
-               in.name == "record_standard_events" || in.name == "record_standard_batch") {
+    } else if (in.name == "unlock_achievement" || in.name == "set_stat") {
         url = api + "/private/player/progress";
     } else if (in.name == "bug_notices") {
         method = "GET";
@@ -2439,6 +2639,96 @@ Result Client::call(const CallInput& in, Host* host) {
             }
         }
         if (spec->web == WebPolicy::Call) {
+            if (in.table == "games" && (in.name == "boot_ok" || in.name == "first_input" || in.name == "quit")) {
+                const auto pairs = parse_top_level_object(in.args_json);
+                std::ostringstream payload;
+                payload << "{\"name\":" << json_quote(in.name);
+                if (in.name == "boot_ok" || in.name == "first_input") {
+                    int64_t ms = 0;
+                    find_int64_field(pairs, "ms", ms);
+                    ms = std::max<int64_t>(0, std::min<int64_t>(600000, ms));
+                    payload << ",\"fields\":{\"ms\":" << ms << "}";
+                }
+                payload << "}";
+                return host->godot_call("analytics.track", payload.str());
+            }
+            if (in.table == "games" && in.name == "record_standard_events") {
+                const auto pairs = parse_top_level_object(in.args_json);
+                std::string ev = to_lower(trim(find_string_field(pairs, "event")));
+                if (ev.empty()) ev = to_lower(trim(find_string_field(pairs, "event_name")));
+                if (ev.empty()) ev = "session_start";
+                if (!is_standard_launch_milestone(ev)) {
+                    return fail("BAD_REQUEST", "choose a launch event (session_start, boot_ok, first_input, session_end, quit)");
+                }
+                if (ev == "session_start") {
+                    return host->godot_call("analytics.startSession", "{}");
+                }
+                if (ev == "session_end") {
+                    int64_t secs = 0;
+                    if (find_int64_field(pairs, "seconds", secs)) {
+                        secs = std::max<int64_t>(0, std::min<int64_t>(86400, secs));
+                        return host->godot_call("analytics.endSession", "{\"seconds\":" + std::to_string(secs) + "}");
+                    }
+                    return host->godot_call("analytics.endSession", "{}");
+                }
+                std::ostringstream payload;
+                payload << "{\"name\":" << json_quote(ev);
+                if (ev == "boot_ok" || ev == "first_input") {
+                    int64_t ms = 0;
+                    find_int64_field(pairs, "ms", ms);
+                    ms = std::max<int64_t>(0, std::min<int64_t>(600000, ms));
+                    payload << ",\"fields\":{\"ms\":" << ms << "}";
+                }
+                payload << "}";
+                return host->godot_call("analytics.track", payload.str());
+            }
+            if (in.table == "games" && in.name == "record_standard_batch") {
+                const auto pairs = parse_top_level_object(in.args_json);
+                std::string arr_raw;
+                if (!find_raw_field(pairs, "events", arr_raw)) {
+                    return fail("BAD_REQUEST", "events array is required");
+                }
+                const auto items = split_json_array_items(arr_raw);
+                if (items.empty() || items.size() > kMaxBatchEvents) {
+                    return fail("BAD_REQUEST", "events must contain 1 to 100 launch events");
+                }
+                Result last = ok_data("{}");
+                for (const auto& item : items) {
+                    std::string ev;
+                    int64_t ms = 0;
+                    int64_t secs = 0;
+                    bool has_secs = false;
+                    if (item.size() >= 2 && item.front() == '"' && item.back() == '"') {
+                        ev = to_lower(trim(unescape_json_string(item.substr(1, item.size() - 2))));
+                    } else if (!item.empty() && item.front() == '{') {
+                        const auto obj = parse_top_level_object(item);
+                        ev = to_lower(trim(find_string_field(obj, "event")));
+                        find_int64_field(obj, "ms", ms);
+                        has_secs = find_int64_field(obj, "seconds", secs);
+                    }
+                    if (!is_standard_launch_milestone(ev)) {
+                        return fail("BAD_REQUEST", "choose launch events only (session_start, boot_ok, first_input, session_end, quit)");
+                    }
+                    if (ev == "session_start") {
+                        last = host->godot_call("analytics.startSession", "{}");
+                    } else if (ev == "session_end") {
+                        last = host->godot_call("analytics.endSession",
+                                                has_secs ? ("{\"seconds\":" + std::to_string(std::max<int64_t>(0, std::min<int64_t>(86400, secs))) + "}") : "{}");
+                    } else {
+                        std::ostringstream payload;
+                        payload << "{\"name\":" << json_quote(ev);
+                        if (ev == "boot_ok" || ev == "first_input") {
+                            payload << ",\"fields\":{\"ms\":" << std::max<int64_t>(0, std::min<int64_t>(600000, ms)) << "}";
+                        }
+                        payload << "}";
+                        last = host->godot_call("analytics.track", payload.str());
+                    }
+                    if (!last.ok) {
+                        return last;
+                    }
+                }
+                return last;
+            }
             const std::string method = spec->godot[0] ? spec->godot : field(in.args_json, "method");
             return host->godot_call(method, in.args_json);
         }
