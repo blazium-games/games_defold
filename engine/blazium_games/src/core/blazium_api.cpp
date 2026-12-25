@@ -1347,6 +1347,8 @@ Result Client::flush_analytics_queue(int64_t now_ms, bool force) {
     for (int round = 0; round < 10 && !queue_.empty(); ++round) {
         std::ostringstream body;
         body << "{\"partial\":true";
+        // The service corrects the event times when this clock is wrong.
+        if (use_public) body << ",\"sent_at\":" << now_sec;
         if (editor_) body << ",\"editor\":true";
         if (debug_build_) body << ",\"debug_build\":true";
         if (editor_test_) body << ",\"editor_test\":true";
