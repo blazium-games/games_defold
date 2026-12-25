@@ -369,6 +369,9 @@ int main() {
                    "consented events send anonymous=false");
             expect(sent2[1].body.find("\"partial\":true") != std::string::npos,
                    "batch sends partial=true");
+            expect(sent2[0].body.find("\"sent_at\":1700000011,") != std::string::npos &&
+                       sent2[1].body.find("\"sent_at\":1700000020,") != std::string::npos,
+                   "each attempt says when it is sent");
         }
 
         // Queue cap drops free events before purchase.
