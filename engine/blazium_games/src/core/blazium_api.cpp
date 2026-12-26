@@ -702,6 +702,14 @@ std::string service_message(const std::string& body) {
     return !error.empty() && error[0] == '{' ? find_string_field(parse_top_level_object(error), "message") : unquote_json_string(error);
 }
 
+// 4033: the project takes no reports, for example because its owner paused them.
+bool reporting_is_off(const HttpResponse& resp) {
+    std::string error;
+    int64_t code = 0;
+    return resp.status == 403 && find_raw_field(parse_top_level_object(resp.body), "error", error) &&
+           find_int64_field(parse_top_level_object(error), "code", code) && code == 4033;
+}
+
 } // namespace
 
 std::string Result::json() const {
@@ -1220,6 +1228,9 @@ Result Client::enqueue_analytics_event(const std::string& event_name,
         const char* reason = consent_ == ConsentState::Denied ? "consent_denied" : "consent_pending";
         return ok_data(std::string("{\"queued\":false,\"reason\":") + json_quote(reason) + "}");
     }
+    if (reporting_off_) {
+        return ok_data("{\"queued\":false,\"reason\":\"reporting_off\"}");
+    }
     const std::string sid = is_hex32(override_session_id) ? override_session_id : ensure_session_id();
     const bool has_id = can_use_install_id();
     std::string eid;
@@ -1375,6 +1386,18 @@ Result Client::settle_batch(const std::vector<std::pair<std::string, std::string
     const auto refused = answer_rows(resp.body, "rejected");
     if (editor_test_ && log_) {
         log_test_answer(events, resp);
+    }
+    if (reporting_is_off(resp)) {
+        // Asking again does not help. The next start of the game tries once more.
+        const std::string why = service_message(resp.body);
+        reporting_off_ = true;
+        rejected += events.size();
+        queue_.clear();
+        save_queue_to_disk();
+        if (log_ && !editor_test_) {
+            log_(true, "Blazium analytics: nothing more is sent until the next start. " + why);
+        }
+        return fail("FEATURE_OFF", why.empty() ? "reporting is off for this project" : why, false);
     }
     std::set<std::string> drop;
     Result out = ok_data("{}");
@@ -1870,7 +1893,7 @@ Result Client::analytics_dispatch(const CallInput& in) {
             if (!r.ok) {
                 return r;
             }
-            ++queued;
+            if (!reporting_off_) ++queued;
         }
         std::ostringstream ss;
         ss << "{\"queued\":" << queued << ",\"queue_size\":" << queue_.size() << "}";

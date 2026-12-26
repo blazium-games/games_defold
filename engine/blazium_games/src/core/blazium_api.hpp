@@ -274,6 +274,7 @@ private:
     size_t max_queue_events_ = 5000;
     int64_t max_queue_age_sec_ = 7 * 86400;
     size_t flush_threshold_ = 50;
+    bool reporting_off_ = false; // the service said 4033, for this run of the game
     int retry_failures_ = 0;
     int64_t next_retry_ms_ = 0;
 };
