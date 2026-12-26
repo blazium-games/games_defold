@@ -1,7 +1,7 @@
 #pragma once
 
 // Minimal Lua 5.1 C API shim for standalone CMake unit testing of blazium_bind.cpp
-// without requiring the private Defold engine SDK headers.
+// without requiring a local copy of the Defold SDK.
 
 #include <cstddef>
 #include <cstring>

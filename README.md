@@ -1,10 +1,32 @@
-# games_defold
+# Blazium Games for Defold
 
-Native Defold engine library for Blazium Games. It is compiled into [blazium-games/defold](https://github.com/blazium-games/defold) on the `blazium` branch. It is not a game native extension: there is no `ext.manifest`, and Bob is not the build.
+Add Blazium Games to a project in the [official Defold editor](https://defold.com/download/). Defold builds and links the [native extension](https://defold.com/manuals/extensions/) through its build service. A standard installation and an internet connection are enough to try the example.
 
-Lua entry points are `blazium.games`, `blazium.lobby`, `blazium.ice`, `blazium.sapi`, `blazium.service`, and `blazium.set_listener`.
+## Install
 
-Desktop builds load `blazium_api64.dll` or `libblazium_api.so` when it is next to the engine. HTML5 builds call `window.Blazium` and `POST /blazium/token` for the `sapi` and `lobby` audiences only.
+1. Open **game.project** and find **Project → Dependencies**.
+2. Add the [latest release ZIP](https://github.com/blazium-games/games_defold/releases/latest/download/blazium-games.zip). To pin a release, use the link to `blazium-games.zip` under that [release](https://github.com/blazium-games/games_defold/releases). Until the first release, use the [main branch archive](https://github.com/blazium-games/games_defold/archive/refs/heads/main.zip) after the extension has landed.
+3. Save, choose **Project → Fetch Libraries**, then **Project → Build**. The first build may take a little longer.
+
+The dependency entry for a project with no other libraries is shown below. When editing by hand, use the next free number and keep the existing `[project]` section.
+
+```ini
+[project]
+dependencies#0 = https://github.com/blazium-games/games_defold/releases/latest/download/blazium-games.zip
+```
+
+The Lua tables are available on startup. To check installation without an account or sending data, put this in a script. You can also open the included `game.project` and build the [example](example/example.script).
+
+```lua
+function init(self)
+    assert(type(blazium.games.report_bug) == "function")
+    print("Blazium Games extension ready")
+end
+```
+
+Projects moving from an engine with Blazium built in should switch to the official editor and remove any old local copy of `blazium_games` before adding the dependency. Keep existing Lua calls. The API includes `blazium.games`, `blazium.lobby`, `blazium.ice`, `blazium.sapi`, `blazium.service` and `blazium.set_listener`.
+
+The extension uses the public Defold SDK. CI tests Defold 1.14.2. Analytics and guest bug reports use game and build identifiers. Desktop launcher features use the optional `blazium_api64.dll` or `libblazium_api.so` when available. On HTML5, the Blazium play page provides `window.Blazium` and the token endpoint. Scoped tokens stay on the current HTTPS game page under `play.blazium.online` or the current Discord activity proxy. A standalone browser page cannot supply player account features without that host.
 
 ## Analytics, persistent queue and Lua tables
 
@@ -17,8 +39,8 @@ blazium.games.configure_analytics({
     app_version = "1.0.0",
 })
 
--- Save a persistent random install id on disk only after consent.
-blazium.games.set_consent(true)
+-- Use the player's actual choice from your consent screen.
+blazium.games.set_consent(player_accepted_analytics == true)
 blazium.games.start_session()
 blazium.games.level_start({ level = "1-1", world = "forest" })
 blazium.games.level_complete({ level = "1-1", score = 420, seconds = 32 })
@@ -66,10 +88,28 @@ end
 - The launcher's library is used when `init` succeeded. Without it the report goes to the service: for the signed-in player, or for a guest with the `app_id` and `build_id` from `configure_analytics`. `restore_session` takes `game_uid` when `configure_analytics` was not called.
 - A picture may be 32 MiB for a signed-in player and 2 MiB for a guest or in the browser.
 
+## Build and test the extension
+
+The CMake tests exercise the portable client, Lua bindings, queue and report sender with local fixtures. They need C++17 and CMake 3.16 or newer.
+
 ```bash
-cmake -S . -B build
-cmake --build build
-ctest --test-dir build --output-on-failure
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
 ```
 
-The engine compile that produces `dmengine` lives on the fork and needs `DM_PACKAGES_URL`.
+To test the distribution, use Python 3.11 or newer, Git, Java 25 and [Bob 1.14.2](https://github.com/defold/defold/releases/tag/1.14.2). The following commands run from this checkout on Linux.
+
+```bash
+python3 tools/package.py
+python3 -m unittest discover -s tests -p test_package.py
+python3 tools/build_consumer.py /path/to/bob.jar x86_64-linux --smoke
+```
+
+The package script uses tracked files. It includes the example for people opening the ZIP directly. Defold imports only `blazium_games/` when a project uses the ZIP as a library. The consumer test serves the ZIP on loopback, fetches it in a clean project and builds with Defold's cloud service. The Linux smoke test launches the headless game and verifies the Lua bindings without sending a report.
+
+## Releases
+
+CI builds the ZIP once, checks its SHA-256 digest and uses that same artifact for Linux, Windows, macOS, iOS, Android and both WebAssembly targets. Only the Linux test launches the game. The mobile builds check compilation and linking without signing or store submission.
+
+To release, update `project.version` in `game.project` and land the change on `main`. Push a matching version tag such as `v1.0.0` on that commit. Once all checks pass, the release job publishes the tested ZIP and checksum to GitHub Releases.

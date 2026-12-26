@@ -1,5 +1,11 @@
 /build/
 /out/
+/.internal/
+/.build/
+/.editor_settings
+/.editorconfig.local
+/dist/
+__pycache__/
 *.exe
 *.obj
 *.o

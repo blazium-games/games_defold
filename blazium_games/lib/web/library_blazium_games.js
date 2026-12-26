@@ -1,8 +1,13 @@
-// HTML5 bridge for the Blazium engine library. The play origin loads /blazium-sdk.js.
+// HTML5 bridge for the Blazium Games native extension. The play origin loads /blazium-sdk.js.
 // This file only talks to window.Blazium and POST /blazium/token.
 
 var LibraryBlaziumGames = {
     $BlaziumGamesCalls: {next: 1, done: {}},
+
+    BlaziumGames_PageOrigin: function (buffer, capacity) {
+        var origin = typeof window !== "undefined" && window.location ? window.location.origin : "";
+        stringToUTF8(origin && lengthBytesUTF8(origin) < capacity ? origin : "", buffer, capacity);
+    },
 
     BlaziumGames_HasHost: function () {
         var host = (typeof window !== "undefined") ? window.Blazium : null;
@@ -58,7 +63,11 @@ var LibraryBlaziumGames = {
     BlaziumGames_Token: function (urlPtr, audiencePtr) {
         var url = UTF8ToString(urlPtr);
         var audience = UTF8ToString(audiencePtr);
+        var origin = typeof window !== "undefined" && window.location ? window.location.origin : "";
         var text = "";
+        if (!origin || (url !== origin + "/blazium/token" && url !== origin + "/.proxy/blazium/token")) {
+            return 0;
+        }
         try {
             var xhr = new XMLHttpRequest();
             xhr.open("POST", url, false);

@@ -1,0 +1,19 @@
+[project]
+title = Blazium Games
+version = 1.0.0
+
+[library]
+include_dirs = blazium_games
+
+[bootstrap]
+main_collection = /example/main.collectionc
+
+[input]
+game_binding = /example/game.input_bindingc
+
+[display]
+width = 640
+height = 360
+
+[script]
+shared_state = 1

@@ -29,6 +29,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #elif !defined(__EMSCRIPTEN__)
 #include <dlfcn.h>
@@ -744,14 +747,26 @@ bool registry_complete() {
     return spec_count() == static_cast<int>(sizeof(kRequired) / sizeof(kRequired[0]));
 }
 
-std::string token_url(const std::string& origin, const std::string& discord_app_id) {
-    if (!discord_app_id.empty()) {
-        return "https://" + discord_app_id + ".discordsays.com/.proxy/blazium/token";
-    }
+std::string token_url(const std::string& origin) {
+    // Use only the current play page. Lua arguments cannot choose the host.
     if (origin.rfind("https://", 0) != 0) {
         return "";
     }
-    return origin + "/blazium/token";
+    const auto dot = origin.find('.', 8);
+    if (dot == std::string::npos || dot == 8) {
+        return "";
+    }
+    const std::string label = origin.substr(8, dot - 8);
+    const std::string domain = origin.substr(dot);
+    if (domain == ".play.blazium.online" && label.size() <= 63 && label.front() != '-' && label.back() != '-' &&
+        label.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos) {
+        return origin + "/blazium/token";
+    }
+    if (domain == ".discordsays.com" && label.size() >= 17 && label.size() <= 20 &&
+        label.find_first_not_of("0123456789") == std::string::npos) {
+        return origin + "/.proxy/blazium/token";
+    }
+    return "";
 }
 
 bool allowed_audience(const std::string& audience) {
@@ -799,14 +814,17 @@ SapiAttempt sapi_attempt(int status, int attempt, int max_retries) {
 }
 
 std::string new_random_hex32() {
-    static std::atomic<uint64_t> counter{1};
     uint32_t words[4] = {};
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     try {
+#endif
         std::random_device rd;
         for (int i = 0; i < 4; ++i) {
             words[i] = rd();
         }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     } catch (...) {
+        static std::atomic<uint64_t> counter{1};
         const uint64_t t = static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
         const uint64_t c = counter.fetch_add(1);
         std::mt19937_64 gen(t ^ (c * 0x9e3779b97f4a7c15ULL));
@@ -817,6 +835,7 @@ std::string new_random_hex32() {
         words[2] = static_cast<uint32_t>(b >> 32);
         words[3] = static_cast<uint32_t>(b & 0xffffffffu);
     }
+#endif
     char buf[33];
     std::snprintf(buf, sizeof(buf), "%08x%08x%08x%08x", words[0], words[1], words[2], words[3]);
     return std::string(buf, 32);
@@ -2883,9 +2902,9 @@ Result Client::call(const CallInput& in, Host* host) {
             if (!allowed_audience(audience)) {
                 return fail("bad_audience", "audience must be sapi or lobby");
             }
-            const std::string url = token_url(in.origin, in.discord_app_id);
+            const std::string url = token_url(in.origin);
             if (url.empty()) {
-                return fail("NO_HOST", "the play origin is not https");
+                return fail("NO_HOST", "expected the HTTPS play page or Discord activity");
             }
             Result posted = host->post_token(url, audience);
             if (posted.ok) {
@@ -2894,10 +2913,10 @@ Result Client::call(const CallInput& in, Host* host) {
                 if (!token.empty()) {
                     int seconds = 600;
                     if (!expires.empty()) {
-                        try {
-                            seconds = std::stoi(expires);
-                        } catch (...) {
-                            seconds = 600;
+                        char* end = nullptr;
+                        const long parsed = std::strtol(expires.c_str(), &end, 10);
+                        if (end != expires.c_str() && *end == 0 && parsed > 0 && parsed <= INT32_MAX) {
+                            seconds = static_cast<int>(parsed);
                         }
                     }
                     tokens_.put(audience, token, seconds, in.now_ms);

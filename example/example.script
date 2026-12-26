@@ -1,0 +1,15 @@
+-- Offline smoke test. No credentials, consent changes, events or reports.
+function init(self)
+    assert(type(blazium) == "table", "Blazium Games native extension missing")
+    for _, name in ipairs({ "games", "lobby", "ice", "sapi", "service" }) do
+        assert(type(blazium[name]) == "table", "Missing blazium." .. name)
+    end
+    assert(type(blazium.games.report_bug) == "function")
+    assert(type(blazium.set_listener) == "function")
+    local report = json.decode(blazium.games.bug_report_result())
+    assert(report.ok and report.data.state == "none")
+    print("Blazium Games extension ready")
+    if sys.get_config_string("blazium.smoke_test") == "1" then
+        sys.exit(0)
+    end
+end
