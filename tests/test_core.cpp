@@ -537,6 +537,71 @@ int main() {
         std::filesystem::remove_all(dir, ec);
     }
 
+    // A project with reports off gets one request, then nothing until the next start.
+    for (const bool threaded : {true, false}) {
+        const auto dir = std::filesystem::temp_directory_path() / ("blazium_defold_off_" + blazium::new_random_hex32());
+        std::error_code ec;
+        size_t requests = 0;
+        std::vector<std::string> lines;
+        blazium::HttpResponse off;
+        off.status = 403;
+        off.body = "{\"success\":false,\"error\":{\"code\":4033,\"message\":\"Reporting is off for this project.\"}}";
+        const int64_t start = 1798070400000LL;
+        const std::string setup = "{\"storage_dir\":\"" + dir.generic_string() +
+                                  "\",\"app_id\":\"11111111-1111-4111-8111-111111111111\",\"build_id\":\"b1\"}";
+        const blazium::HttpSend send = [&](const blazium::HttpRequest&) {
+            ++requests;
+            return off;
+        };
+        auto begin = [&](blazium::Client& game) {
+            if (threaded) {
+                game.set_http([&](const blazium::HttpRequest&, std::function<void(const blazium::HttpResponse&)> done) {
+                    ++requests;
+                    done(off);
+                    return true;
+                });
+            }
+            game.set_log([&](bool, const std::string& line) { lines.push_back(line); });
+        };
+        auto run = [&](blazium::Client& game, const std::string& name, const std::string& args, int64_t now) {
+            blazium::CallInput input;
+            input.table = "games";
+            input.name = name;
+            input.args_json = args;
+            input.now_ms = now;
+            return game.call(input, nullptr);
+        };
+        auto has = [](const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; };
+        blazium::Client game(send);
+        begin(game);
+        run(game, "configure_analytics", setup, start);
+        run(game, "set_consent", "{\"analytics\":true}", start);
+        run(game, "track", "{\"name\":\"one\"}", start);
+        const auto first = run(game, "flush", "{}", start);
+        expect(threaded ? first.ok : !first.ok && first.code == "FEATURE_OFF" && !first.retryable, "a flush without a thread names the reason");
+        game.update(start + 1000);
+        const auto late = run(game, "track", "{\"name\":\"two\"}", start + 2000);
+        expect(late.ok && has(late.data_json, "\"queued\":false") && has(late.data_json, "reporting_off"), "no event is kept while reports are off");
+        const auto batch = run(game, "record_standard_batch", "{\"build_id\":\"b1\",\"events\":[{\"event\":\"quit\"}]}", start + 2000);
+        expect(batch.ok && has(batch.data_json, "\"queued\":0"), "a batch does not say that it was kept");
+        for (int minute = 1; minute < 10; ++minute) {
+            game.update(start + minute * 60000);
+        }
+        run(game, "flush", "{}", start + 700000);
+        expect(requests == 1, "a game with reports off is not asked again");
+        expect(has(run(game, "analytics_state", "{}", start + 700000).data_json, "\"queued\":0"), "the queue is empty");
+        expect(lines.size() == 1 && has(lines[0], "Reporting is off for this project."), "the log says it once");
+
+        blazium::Client next(send);
+        begin(next);
+        run(next, "configure_analytics", setup, start + 800000);
+        expect(has(run(next, "analytics_state", "{}", start + 800000).data_json, "\"queued\":0"), "nothing waits on the disk");
+        run(next, "track", "{\"name\":\"three\"}", start + 800000);
+        run(next, "flush", "{}", start + 800000);
+        expect(requests == 2, "the next start tries once more");
+        std::filesystem::remove_all(dir, ec);
+    }
+
     // The engine sends on its own thread, and a debug engine sends each event at once as a test.
     {
         const auto dir = std::filesystem::temp_directory_path() / ("blazium_defold_async_" + blazium::new_random_hex32());
