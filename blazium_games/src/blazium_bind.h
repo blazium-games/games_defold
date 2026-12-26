@@ -15,5 +15,3 @@ struct lua_State;
 
 void BlaziumGames_SetRuntime(blazium::Client* client, blazium::Host* host, bool web, const char* page_origin = nullptr);
 void BlaziumGames_Register(lua_State* L);
-// Lets the client ask for a picture of the game. 0 ends it.
-void BlaziumGames_WatchPicture(blazium::Client* client);

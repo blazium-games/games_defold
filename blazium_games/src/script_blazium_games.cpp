@@ -10,6 +10,7 @@
 #if !defined(__EMSCRIPTEN__)
 
 #include "blazium_bind.h"
+#include "blazium_picture.h"
 
 #include <dmsdk/dlib/http.h>
 #include <dmsdk/extension/extension.hpp>
@@ -118,6 +119,7 @@ static dmExtension::Result Finalize(dmExtension::Params*) {
 
 static dmExtension::Result RegisterExtension(dmExtension::HExtension extension) {
     dmExtension::SetInitializeFn(extension, Initialize);
+    BlaziumGames_RegisterPicture(extension);
     dmExtension::SetUpdateFn(extension, Update);
     dmExtension::SetFinalizeFn(extension, Finalize);
     return dmExtension::RESULT_OK;

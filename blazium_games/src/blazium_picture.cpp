@@ -9,9 +9,8 @@
 
 // Reads the picture of the game for a bug report, after a frame was drawn and only when the game asked for it.
 
-#include "blazium_bind.h"
+#include "blazium_picture.h"
 
-#include <dmsdk/extension/extension.hpp>
 #include <dmsdk/graphics/graphics.h>
 
 #include <vector>
@@ -41,13 +40,13 @@ static dmExtension::Result AfterRender(dmExtension::Params*) {
     return dmExtension::RESULT_OK;
 }
 
+void BlaziumGames_RegisterPicture(dmExtension::HExtension extension) {
+    dmExtension::SetPostRenderFn(extension, AfterRender);
+}
+
 void BlaziumGames_WatchPicture(blazium::Client* client) {
-    static bool registered = false;
     g_PictureClient = client;
-    if (client != 0 && !registered) {
-        registered = dmExtension::RegisterCallback(dmExtension::CALLBACK_POST_RENDER, AfterRender);
-    }
     if (client != 0) {
-        client->set_can_take_picture(registered);
+        client->set_can_take_picture(true);
     }
 }

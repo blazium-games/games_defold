@@ -88,6 +88,35 @@ end
 - The launcher's library is used when `init` succeeded. Without it the report goes to the service: for the signed-in player, or for a guest with the `app_id` and `build_id` from `configure_analytics`. `restore_session` takes `game_uid` when `configure_analytics` was not called.
 - A picture may be 32 MiB for a signed-in player and 2 MiB for a guest or in the browser.
 
+### Reports without a connection
+
+`save_bug_report` keeps a report that ended with the code `NETWORK`. It takes the same table as `report_bug`; give it the `report_id` of the failed report. The extension sends it later: at the next start, after a sign-in or after another report that arrived.
+
+- Up to five reports wait for up to seven days. After that they are deleted. A picture may be 2 MiB.
+- A report goes only with the account of the player who wrote it. The file holds no session and no account name.
+- `saved_bug_reports` answers with the number that is `waiting`. `clear_saved_bug_reports` deletes them.
+- This does not work in the browser or in a game that the launcher's library serves.
+
+## Bug report form
+
+A ready form where the player writes what happened. Add `/blazium_games/bug_form/bug_form.go` to the collection that is always loaded, and open it with a message:
+
+```lua
+msg.post("/bug_form#form", "open_bug_form", {
+    details = "level: 3",   -- optional, sent only with the technical details
+    log = last_log_lines,   -- optional, sent only with the technical details
+})
+```
+
+- Call `configure_analytics` first, or sign the player in, as for `report_bug`.
+- The form takes a picture of the game before it opens, and shows it. **The picture and the technical details are off until the player ticks them, and nothing is sent before the player presses Send.**
+- The technical details are the time, the engine, the system and device model, the window size, the language, and the `details` and `log` that you give. Do not put passwords or personal data in them.
+- Without a connection the report is kept and sent later, as above.
+- The form needs these actions in your input bindings: `touch`, `text`, `marked_text`, `backspace`, `enter`, `tab`, `shift`, `esc`, `up`, `down`, `left`, `right` and `press`. Copy them from `/blazium_games/bug_form/bug_form.input_binding`, or use that file. Mouse, touch, keyboard and gamepad work.
+- While the form is open it takes all input that comes after its own `acquire_input_focus`. It does not pause the game: do that when you open it.
+- It posts `bug_form_answer` (`state` is `sent`, `saved` or `failed`, with `bug_uid` and `code`) and `bug_form_closed` to the script that opened it. `close_bug_form` closes it.
+- `texts` and `colors` in the message replace the texts and colors at the top of `bug_form.gui_script`. The font has the letters of English only. For other languages set a font of your own with `go.set("#form", "fonts", font, { key = "form" })`, of size 32.
+
 ## Build and test the extension
 
 The CMake tests exercise the portable client, Lua bindings, queue and report sender with local fixtures. They need C++17 and CMake 3.16 or newer.
@@ -105,6 +134,8 @@ python3 tools/package.py
 python3 -m unittest discover -s tests -p test_package.py
 python3 tools/build_consumer.py /path/to/bob.jar x86_64-linux --smoke
 ```
+
+`tools/test_form.py` uses the form in a real engine on a virtual screen, with a local server in place of the service. The checks on GitHub show how to set it up.
 
 The package script uses tracked files. It includes the example for people opening the ZIP directly. Defold imports only `blazium_games/` when a project uses the ZIP as a library. The consumer test serves the ZIP on loopback, fetches it in a clean project and builds with Defold's cloud service. The Linux smoke test launches the headless game and verifies the Lua bindings without sending a report.
 
