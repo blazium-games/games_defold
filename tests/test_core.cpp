@@ -1,4 +1,5 @@
 #include "core/blazium_api.hpp"
+#include "core/blazium_jpeg.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -815,6 +816,157 @@ int main() {
         expect(browser.call(web, &page).code == "NO_HOST", "no page");
         std::error_code ignored;
         std::filesystem::remove(shot, ignored);
+    }
+
+    // Reports without a connection.
+    {
+        const std::string app = "11111111-1111-4111-8111-111111111111";
+        const auto dir = std::filesystem::temp_directory_path() / ("blazium_saved_" + blazium::new_random_hex32());
+        std::filesystem::create_directories(dir);
+        const auto shot = dir / "shot.jpg";
+        std::ofstream(shot, std::ios::binary) << std::string("\xff\xd8\xff\n\0end", 8);
+        // {"user_uid":"player-one"} and {"uid":"player-two"}
+        const std::string one = "h.eyJ1c2VyX3VpZCI6InBsYXllci1vbmUifQ.s";
+        const std::string two = "h.eyJ1aWQiOiJwbGF5ZXItdHdvIn0.s";
+        auto games = [](const std::string& name, const std::string& args, int64_t now) {
+            blazium::CallInput input;
+            input.table = "games";
+            input.name = name;
+            input.args_json = args;
+            input.now_ms = now;
+            return input;
+        };
+        auto has = [](const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; };
+        const int64_t start = 1790000000000;
+        std::vector<blazium::HttpRequest> sent;
+        blazium::HttpResponse reply;
+        auto open = [&](blazium::Client& game) {
+            game.set_storage_dir(dir.string());
+            game.set_http([&](const blazium::HttpRequest& request, std::function<void(const blazium::HttpResponse&)> done) {
+                sent.push_back(request);
+                done(reply);
+                return true;
+            });
+            game.call(games("configure_analytics", "{\"app_id\":\"" + app + "\",\"build_id\":\"build-7\"}", start), nullptr);
+        };
+        auto waiting = [&](blazium::Client& game, int count, int64_t now = 1790000000000) {
+            return has(game.call(games("saved_bug_reports", "{}", now), nullptr).data_json, "\"waiting\":" + std::to_string(count) + "}");
+        };
+        {
+            blazium::Client game;
+            game.set_storage_dir(dir.string());
+            expect(game.call(games("save_bug_report", "{\"message\":\"m\"}", start), nullptr).code == "BAD_REQUEST", "a guest's report needs the app and build id");
+            open(game);
+            expect(game.call(games("save_bug_report", "{\"message\":\" \"}", start), nullptr).code == "BAD_REQUEST", "a saved report needs a message");
+            blazium::Result result = game.call(games("save_bug_report", "{\"message\":\"from a guest\",\"log\":\"l1\\nl2\",\"report_id\":\"0123456789abcdef\",\"screenshot_path\":\"" + shot.generic_u8string() + "\"}", start), nullptr);
+            expect(result.ok && has(result.data_json, "\"waiting\":1") && has(result.data_json, "\"screenshot_missing\":\"\""), "kept with its picture");
+            game.call(games("save_bug_report", "{\"message\":\"from a guest, again\",\"report_id\":\"0123456789abcdef\"}", start), nullptr);
+            game.call(games("save_bug_report", "{\"message\":\"from a guest\",\"log\":\"l1\\nl2\",\"report_id\":\"0123456789abcdef\",\"screenshot_path\":\"" + shot.generic_u8string() + "\"}", start), nullptr);
+            expect(waiting(game, 1), "the same report is kept once");
+            game.call(games("restore_session", "{\"token\":\"" + one + "\",\"game_uid\":\"" + app + "\"}", start), nullptr);
+            expect(game.call(games("save_bug_report", "{\"message\":\"from player one\"}", start), nullptr).ok && waiting(game, 2), "and one of a player");
+            game.call(games("restore_session", "{\"token\":\"no-token\"}", start), nullptr);
+            expect(game.call(games("save_bug_report", "{\"message\":\"m\"}", start), nullptr).code == "NOT_SAVED", "a player's report never becomes a guest's");
+        }
+        for (const auto& file : std::filesystem::directory_iterator(dir)) {
+            std::ifstream in(file.path(), std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            expect(!has(text, "player-one") && !has(text, one), "the file names no account and holds no session");
+        }
+        {
+            // The next start, still without a connection.
+            blazium::Client game;
+            open(game);
+            reply.status = 0;
+            for (int i = 0; i < 5; ++i) {
+                game.update(start + i);
+            }
+            expect(sent.size() == 1 && waiting(game, 2), "one try, and all of them stay");
+        }
+        {
+            blazium::Client game;
+            open(game);
+            sent.clear();
+            reply.status = 503;
+            for (int i = 0; i < 5; ++i) {
+                game.update(start + i);
+            }
+            expect(sent.size() == 1 && waiting(game, 2), "the service is busy: it stays");
+        }
+        blazium::Client game;
+        open(game);
+        sent.clear();
+        reply.status = 201;
+        reply.body = "{\"data\":{\"bug_uid\":\"bug_9\"}}";
+        for (int i = 0; i < 5; ++i) {
+            game.update(start + i);
+        }
+        expect(sent.size() == 1 && waiting(game, 1), "the guest's report is sent, the player's waits");
+        expect(sent[0].url == "https://api.blazium.online/api/v1/public/bugs" && sent[0].idempotency_key == "0123456789abcdef", "with its own id, on the guest route");
+        expect(has(sent[0].body, "from a guest\r\n") && has(sent[0].body, "l1\nl2") && has(sent[0].body, std::string("\xff\xd8\xff\n\0end", 8)) && has(sent[0].body, "filename=\"screenshot.jpeg\""), "text, log and picture are whole");
+        game.call(games("restore_session", "{\"token\":\"" + two + "\"}", start), nullptr);
+        for (int i = 0; i < 5; ++i) {
+            game.update(start + i);
+        }
+        expect(sent.size() == 1 && waiting(game, 1), "another player does not send it");
+        game.call(games("restore_session", "{\"token\":\"" + one + "\"}", start), nullptr);
+        reply.status = 403;
+        reply.body = "{\"error\":{\"message\":\"this account cannot send reports\"}}";
+        for (int i = 0; i < 5; ++i) {
+            game.update(start + i);
+        }
+        expect(sent.size() == 2 && sent[1].authorization == "Bearer " + one && has(sent[1].url, "/games/" + app + "/bugs"), "the player who wrote it does");
+        expect(waiting(game, 0), "and a refusal is final");
+        for (int i = 0; i < 5; ++i) {
+            expect(game.call(games("save_bug_report", "{\"message\":\"m\"}", start), nullptr).ok, "five reports fit");
+        }
+        expect(game.call(games("save_bug_report", "{\"message\":\"m\"}", start), nullptr).code == "TOO_MANY_SAVED", "and no sixth");
+        expect(waiting(game, 0, start + 8LL * 24 * 3600 * 1000), "after seven days they are gone");
+        game.call(games("save_bug_report", "{\"message\":\"m\"}", start), nullptr);
+        game.call(games("clear_saved_bug_reports", "{}", start), nullptr);
+        expect(waiting(game, 0), "the game can delete them");
+        blazium::CallInput web = games("save_bug_report", "{\"message\":\"m\"}", start);
+        web.web = true;
+        expect(game.call(web, nullptr).code == "NOT_SUPPORTED", "not in the browser");
+
+        // The picture of the game.
+        expect(has(game.call(games("take_bug_picture", "{}", start), nullptr).data_json, "\"state\":\"unavailable\"") && !game.picture_wanted(), "an engine that cannot read its picture");
+        game.set_can_take_picture(true);
+        game.call(games("take_bug_picture", "{}", start), nullptr);
+        expect(game.picture_wanted(), "the engine is asked");
+        std::vector<uint8_t> frame(2000 * 1001 * 4);
+        for (int y = 0; y < 1001; ++y) {
+            for (int x = 0; x < 2000; ++x) {
+                uint8_t* pixel = &frame[(static_cast<size_t>(y) * 2000 + x) * 4];
+                pixel[2] = x < 1000 ? 220 : 20; // red on the left
+                pixel[1] = static_cast<uint8_t>(y * 255 / 1000);
+                pixel[0] = (x / 40 + y / 40) % 2 ? 200 : 40;
+            }
+        }
+        game.take_picture(frame.data(), 2000, 1001);
+        const std::string state = game.call(games("bug_picture", "{}", start), nullptr).data_json;
+        expect(has(state, "\"state\":\"ready\"") && has(state, "\"width\":1600,\"height\":800"), "it is made smaller");
+        int pictures = 0;
+        for (const auto& file : std::filesystem::directory_iterator(dir)) {
+            if (has(file.path().filename().string(), "bug-picture-")) {
+                ++pictures;
+                std::ifstream in(file.path(), std::ios::binary);
+                const std::string jpeg((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                expect(jpeg.size() > 2000 && jpeg.size() < 2 * 1024 * 1024 && jpeg.compare(0, 3, "\xff\xd8\xff") == 0 && jpeg.compare(jpeg.size() - 2, 2, "\xff\xd9") == 0, "a whole JPEG");
+                if (const char* keep = std::getenv("BLAZIUM_KEEP_PICTURE")) {
+                    std::filesystem::copy_file(file.path(), keep, std::filesystem::copy_options::overwrite_existing);
+                }
+            }
+        }
+        expect(pictures == 1, "one picture");
+        game.call(games("take_bug_picture", "{}", start), nullptr);
+        game.take_picture(nullptr, 0, 0);
+        expect(has(game.call(games("bug_picture", "{}", start), nullptr).data_json, "\"state\":\"unavailable\""), "no picture this time");
+        for (const auto& file : std::filesystem::directory_iterator(dir)) {
+            expect(!has(file.path().filename().string(), "bug-picture-"), "the old picture is deleted");
+        }
+        std::error_code ignored;
+        std::filesystem::remove_all(dir, ignored);
     }
 
     if (g_failures != 0) {

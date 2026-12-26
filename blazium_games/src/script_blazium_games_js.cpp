@@ -75,12 +75,14 @@ static dmExtension::Result Initialize(dmExtension::Params* params) {
     char origin[256] = {};
     BlaziumGames_PageOrigin(origin, sizeof(origin));
     BlaziumGames_SetRuntime(&g_Client, &g_Host, true, origin);
+    BlaziumGames_WatchPicture(&g_Client);
     BlaziumGames_Register(params->m_L);
     dmLogInfo("blazium_games: web bridge registered");
     return dmExtension::RESULT_OK;
 }
 
 static dmExtension::Result Finalize(dmExtension::Params*) {
+    BlaziumGames_WatchPicture(0);
     BlaziumGames_SetRuntime(0, 0, false);
     return dmExtension::RESULT_OK;
 }

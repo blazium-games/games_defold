@@ -98,6 +98,7 @@ static dmExtension::Result Initialize(dmExtension::Params* params) {
         }
     });
     BlaziumGames_SetRuntime(&g_Client, 0, false);
+    BlaziumGames_WatchPicture(&g_Client);
     BlaziumGames_Register(params->m_L);
     dmLogInfo("blazium_games: registered");
     return dmExtension::RESULT_OK;
@@ -110,6 +111,7 @@ static dmExtension::Result Update(dmExtension::Params*) {
 
 static dmExtension::Result Finalize(dmExtension::Params*) {
     g_Client.set_http(blazium::HttpStart());
+    BlaziumGames_WatchPicture(0);
     BlaziumGames_SetRuntime(0, 0, false);
     return dmExtension::RESULT_OK;
 }
