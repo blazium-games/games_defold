@@ -301,10 +301,8 @@ local function details(self)
     local w, h = window.get_size()
     local lines = {
         "time: " .. os.date("!%Y-%m-%d %H:%M:%SZ"),
-        "running for: " .. math.floor(socket.gettime() - self.started) .. " s",
         "engine: Defold " .. engine.version .. (engine.is_debug and " (debug)" or ""),
         "system: " .. info.system_name .. " " .. info.system_version,
-        "device: " .. info.manufacturer .. " " .. info.device_model,
         "window: " .. w .. " x " .. h,
         "language: " .. info.language,
     }
@@ -426,7 +424,6 @@ local function step(self, by)
 end
 
 function init(self)
-    self.started = socket.gettime()
     self.open = false
     gui.set_render_order(15)
 end
