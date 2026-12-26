@@ -153,7 +153,9 @@ local function layout(self)
             place(control.box, x, y, inner, control.height)
             local side = 18 * unit
             place(control.frame, x + 6 * unit, y - (control.height - side) / 2, side, side)
-            place(control.tick, x + 10 * unit, y - (control.height - side) / 2 - 4 * unit, side - 8 * unit, side - 8 * unit)
+            for node, inset in pairs({ [control.hole] = 2 * unit, [control.tick] = 5 * unit }) do
+                place(node, x + 6 * unit + inset, y - (control.height - side) / 2 - inset, side - 2 * inset, side - 2 * inset)
+            end
             place_text(control.label, x + 34 * unit, y - gap / 2, inner - 34 * unit, text)
             y = y - control.height
         end
@@ -263,7 +265,8 @@ local function show(self, picture)
         end
     end
     local function choice(text)
-        local control = { box = root(box(self, self.colors.panel)), frame = root(box(self, self.colors.field)) }
+        local control = { box = root(box(self, self.colors.panel)), frame = root(box(self, self.colors.hint)) }
+        control.hole = root(box(self, self.colors.panel))
         control.tick = root(box(self, self.colors.text))
         control.label = root(label(self, text))
         return control

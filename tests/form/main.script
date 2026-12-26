@@ -23,7 +23,7 @@ function on_message(self, message_id, message)
             json.decode(blazium.games.saved_bug_reports()).data.waiting)
     elseif message_id == hash("bug_form_closed") then
         print("TEST closed")
-        self.reopen = self.frame + 30
+        self.reopen = self.reopen or self.frame + 30 -- once
     end
 end
 
