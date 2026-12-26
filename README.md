@@ -26,7 +26,7 @@ end
 
 Projects moving from an engine with Blazium built in should switch to the official editor and remove any old local copy of `blazium_games` before adding the dependency. Keep existing Lua calls. The API includes `blazium.games`, `blazium.lobby`, `blazium.ice`, `blazium.sapi`, `blazium.service` and `blazium.set_listener`.
 
-The extension uses the public Defold SDK. CI tests Defold 1.14.2. Analytics and guest bug reports use game and build identifiers. Desktop launcher features use the optional `blazium_api64.dll` or `libblazium_api.so` when available. On HTML5, the Blazium play page provides `window.Blazium` and the token endpoint. A standalone browser page cannot supply player account features without that host.
+The extension uses the public Defold SDK. CI tests Defold 1.14.2. Analytics and guest bug reports use game and build identifiers. Desktop launcher features use the optional `blazium_api64.dll` or `libblazium_api.so` when available. On HTML5, the Blazium play page provides `window.Blazium` and the token endpoint. Scoped tokens stay on the current HTTPS game page under `play.blazium.online` or the current Discord activity proxy. A standalone browser page cannot supply player account features without that host.
 
 ## Analytics, persistent queue and Lua tables
 

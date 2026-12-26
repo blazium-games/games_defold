@@ -136,6 +136,34 @@ int main() {
         expect(sent[0].body.find("\"quit\"") != std::string::npos, "Lua quit serialized");
     }
 
+    // Browser requests are bound to the page supplied by the extension.
+    struct TestPage : public blazium::Host {
+        std::string target;
+        bool has_blazium() const override { return true; }
+        blazium::Result godot_call(const std::string&, const std::string&) override { return {}; }
+        blazium::Result post_token(const std::string& url, const std::string&) override {
+            target = url;
+            return {};
+        }
+    } page;
+    const auto request = [&]() {
+        page.target.clear();
+        call_lua_fn(L, "games", "request_scoped_token", {MockLuaValue::make_str(
+            "{\"audience\":\"sapi\",\"origin\":\"https://other.play.blazium.online\"}")});
+        return page.target;
+    };
+    BlaziumGames_SetRuntime(&client, &page, true, "https://game.play.blazium.online");
+    expect(request() == "https://game.play.blazium.online/blazium/token", "Lua cannot change the play origin");
+    BlaziumGames_SetRuntime(&client, &page, true, "https://123456789012345678.discordsays.com");
+    expect(request() == "https://123456789012345678.discordsays.com/.proxy/blazium/token", "same Discord activity");
+    for (const char* origin : { "", "https://example.org", "https://game.play.blazium.online.example.org",
+                                "https://example.org/path.play.blazium.online", "http://game.play.blazium.online",
+                                "https://play.blazium.online", "https://test.discordsays.com", "https://123.discordsays.com" }) {
+        BlaziumGames_SetRuntime(&client, &page, true, origin);
+        expect(request().empty(), "no token request from an unrecognized host");
+    }
+    BlaziumGames_SetRuntime(&client, &page, true);
+    expect(request().empty(), "no origin carried over when the runtime restarts");
     BlaziumGames_SetRuntime(nullptr, nullptr, false);
     std::filesystem::remove_all(temp_dir, ec);
 

@@ -13,6 +13,5 @@
 
 struct lua_State;
 
-void BlaziumGames_SetRuntime(blazium::Client* client, blazium::Host* host, bool web);
-void BlaziumGames_SetPage(const char* origin, const char* discord_app_id);
+void BlaziumGames_SetRuntime(blazium::Client* client, blazium::Host* host, bool web, const char* page_origin = nullptr);
 void BlaziumGames_Register(lua_State* L);

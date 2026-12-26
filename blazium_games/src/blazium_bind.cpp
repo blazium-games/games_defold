@@ -22,8 +22,7 @@ namespace {
 blazium::Client* g_Client = 0;
 blazium::Host* g_Host = 0;
 bool g_Web = false;
-char g_Origin[256];
-char g_Discord[64];
+std::string g_Origin;
 
 std::string EscapeJsonString(const char* s, size_t len) {
     std::string out;
@@ -228,7 +227,6 @@ int Dispatch(lua_State* L) {
     input.args_json = EncodeLuaArgs(L, name);
     input.web = g_Web;
     input.origin = g_Origin;
-    input.discord_app_id = g_Discord;
     if (g_Client == 0) {
         lua_pushstring(L, "{\"ok\":false,\"error\":{\"code\":\"NO_HOST\",\"message\":\"blazium is not initialized\",\"retryable\":false}}");
         return 1;
@@ -253,21 +251,11 @@ void RegisterTable(lua_State* L, const char* table) {
 
 } // namespace
 
-void BlaziumGames_SetRuntime(blazium::Client* client, blazium::Host* host, bool web) {
+void BlaziumGames_SetRuntime(blazium::Client* client, blazium::Host* host, bool web, const char* page_origin) {
     g_Client = client;
     g_Host = host;
     g_Web = web;
-}
-
-void BlaziumGames_SetPage(const char* origin, const char* discord_app_id) {
-    g_Origin[0] = 0;
-    g_Discord[0] = 0;
-    if (origin != 0) {
-        std::strncpy(g_Origin, origin, sizeof(g_Origin) - 1);
-    }
-    if (discord_app_id != 0) {
-        std::strncpy(g_Discord, discord_app_id, sizeof(g_Discord) - 1);
-    }
+    g_Origin = web && page_origin ? page_origin : "";
 }
 
 void BlaziumGames_Register(lua_State* L) {

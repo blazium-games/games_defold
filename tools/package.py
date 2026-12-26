@@ -6,7 +6,7 @@ import hashlib
 import re
 from pathlib import Path
 import subprocess
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+from zipfile import ZipFile, ZipInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,7 +46,8 @@ def package(tag=None):
             entry.create_system = 3
             entry.external_attr = 0o100644 << 16
             contents = (ROOT / name).read_bytes()
-            archive.writestr(entry, contents, compress_type=ZIP_DEFLATED)
+            # Keep this small source ZIP identical across zlib versions.
+            archive.writestr(entry, contents)
     digest = hashlib.sha256(ARCHIVE.read_bytes()).hexdigest()
     ARCHIVE.with_suffix(".zip.sha256").write_text(f"{digest}  {ARCHIVE.name}\n", encoding="utf-8")
     print(f"{ARCHIVE} ({len(files)} files, SHA-256 {digest})")

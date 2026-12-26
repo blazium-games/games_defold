@@ -747,14 +747,26 @@ bool registry_complete() {
     return spec_count() == static_cast<int>(sizeof(kRequired) / sizeof(kRequired[0]));
 }
 
-std::string token_url(const std::string& origin, const std::string& discord_app_id) {
-    if (!discord_app_id.empty()) {
-        return "https://" + discord_app_id + ".discordsays.com/.proxy/blazium/token";
-    }
+std::string token_url(const std::string& origin) {
+    // Use only the current play page. Lua arguments cannot choose the host.
     if (origin.rfind("https://", 0) != 0) {
         return "";
     }
-    return origin + "/blazium/token";
+    const auto dot = origin.find('.', 8);
+    if (dot == std::string::npos || dot == 8) {
+        return "";
+    }
+    const std::string label = origin.substr(8, dot - 8);
+    const std::string domain = origin.substr(dot);
+    if (domain == ".play.blazium.online" && label.size() <= 63 && label.front() != '-' && label.back() != '-' &&
+        label.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos) {
+        return origin + "/blazium/token";
+    }
+    if (domain == ".discordsays.com" && label.size() >= 17 && label.size() <= 20 &&
+        label.find_first_not_of("0123456789") == std::string::npos) {
+        return origin + "/.proxy/blazium/token";
+    }
+    return "";
 }
 
 bool allowed_audience(const std::string& audience) {
@@ -2890,9 +2902,9 @@ Result Client::call(const CallInput& in, Host* host) {
             if (!allowed_audience(audience)) {
                 return fail("bad_audience", "audience must be sapi or lobby");
             }
-            const std::string url = token_url(in.origin, in.discord_app_id);
+            const std::string url = token_url(in.origin);
             if (url.empty()) {
-                return fail("NO_HOST", "the play origin is not https");
+                return fail("NO_HOST", "expected the HTTPS play page or Discord activity");
             }
             Result posted = host->post_token(url, audience);
             if (posted.ok) {

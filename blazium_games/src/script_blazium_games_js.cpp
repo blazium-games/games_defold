@@ -18,6 +18,7 @@
 #include <cstring>
 
 extern "C" {
+void BlaziumGames_PageOrigin(char* buffer, int capacity);
 int BlaziumGames_HasHost();
 char* BlaziumGames_Call(const char* method, const char* params);
 int BlaziumGames_Start(const char* method, const char* params);
@@ -71,7 +72,9 @@ PageHost g_Host;
 
 static dmExtension::Result Initialize(dmExtension::Params* params) {
     BlaziumGames_Listen(OnEvent);
-    BlaziumGames_SetRuntime(&g_Client, &g_Host, true);
+    char origin[256] = {};
+    BlaziumGames_PageOrigin(origin, sizeof(origin));
+    BlaziumGames_SetRuntime(&g_Client, &g_Host, true, origin);
     BlaziumGames_Register(params->m_L);
     dmLogInfo("blazium_games: web bridge registered");
     return dmExtension::RESULT_OK;

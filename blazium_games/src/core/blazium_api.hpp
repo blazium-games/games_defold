@@ -83,7 +83,7 @@ const Spec& spec_at(int index);
 const Spec* find_spec(const std::string& table, const std::string& name);
 bool registry_complete();
 
-std::string token_url(const std::string& origin, const std::string& discord_app_id);
+std::string token_url(const std::string& origin);
 bool allowed_audience(const std::string& audience);
 
 class TokenCache {
@@ -150,7 +150,6 @@ struct CallInput {
     std::string args_json = "{}";
     bool web = false;
     std::string origin;
-    std::string discord_app_id;
     int64_t now_ms = 0;
 };
 

@@ -50,13 +50,13 @@ int main() {
     expect(blazium::find_spec("data", "global") == nullptr, "server data store is not a client function");
     expect(blazium::find_spec("secrets", "get") == nullptr, "server secrets are not a client function");
 
-    expect(blazium::token_url("https://game.play.blazium.online", "") ==
+    expect(blazium::token_url("https://game.play.blazium.online") ==
                "https://game.play.blazium.online/blazium/token",
            "play origin token url");
-    expect(blazium::token_url("https://game.play.blazium.online", "123") ==
-               "https://123.discordsays.com/.proxy/blazium/token",
+    expect(blazium::token_url("https://123456789012345678.discordsays.com") ==
+               "https://123456789012345678.discordsays.com/.proxy/blazium/token",
            "discord proxy token url");
-    expect(blazium::token_url("http://localhost", "").empty(), "http origins are refused");
+    expect(blazium::token_url("http://localhost").empty(), "http origins are refused");
     expect(blazium::allowed_audience("sapi") && blazium::allowed_audience("lobby"), "audiences");
     expect(!blazium::allowed_audience("server") && !blazium::allowed_audience("admin"), "rejected audiences");
 
@@ -130,14 +130,14 @@ int main() {
     const blazium::Result scoped = client.call(web, &host);
     expect(scoped.ok && host.last_audience == "sapi", "sapi token audience");
     expect(host.last_url == "https://game.play.blazium.online/blazium/token", "token stays on the play origin");
-    web.discord_app_id = "999";
+    web.origin = "https://123456789012345678.discordsays.com";
     client.call(web, &host);
     expect(host.last_url.find(".discordsays.com/.proxy/blazium/token") != std::string::npos, "discord token url");
     web.args_json = "{\"audience\":\"admin\"}";
     expect(client.call(web, &host).code == "bad_audience", "admin audience is refused");
 
     host.present = false;
-    web.discord_app_id.clear();
+    web.origin = "https://game.play.blazium.online";
     web.args_json = "{}";
     web.table = "service";
     web.name = "game_ready";

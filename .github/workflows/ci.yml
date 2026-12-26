@@ -48,6 +48,7 @@ jobs:
             python3 tools/package.py
           fi
           python3 -m unittest discover -s tests -p test_package.py
+          node --test tests/test_web_bridge.js
       - uses: actions/upload-artifact@v4
         with:
           name: blazium-games
