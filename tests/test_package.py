@@ -29,7 +29,12 @@ class PackageTests(unittest.TestCase):
             self.assertIn("blazium_games/src/core/", archive.namelist())
             self.assertIn("blazium_games/lib/web/library_blazium_games.js", archive.namelist())
             self.assertIn(b"BlaziumGamesExt", archive.read("blazium_games/ext.manifest"))
-            for name in archive.namelist():
+            for entry in archive.infolist():
+                self.assertEqual(entry.create_system, 3, entry.filename)
+                self.assertEqual(entry.date_time, (1980, 1, 1, 0, 0, 0), entry.filename)
+                if entry.is_dir():
+                    self.assertEqual(entry.external_attr, (0o40777 << 16) | 0x10, entry.filename)
+                name = entry.filename
                 self.assertTrue(name.startswith(("blazium_games/", "example/")) or name in {
                     "game.project", "README.md", "LICENSE",
                 }, name)

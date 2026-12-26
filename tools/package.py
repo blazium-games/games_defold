@@ -40,7 +40,11 @@ def package(tag=None):
         # Defold enumerates native extension directories, including in ZIP mounts.
         parents = {parent.as_posix() + "/" for file in files for parent in Path(file).parents if parent != Path(".")}
         for folder in sorted(parents):
-            archive.mkdir(folder)
+            entry = ZipInfo(folder)
+            entry.create_system = 3
+            entry.external_attr = (0o40777 << 16) | 0x10
+            entry.CRC = 0
+            archive.mkdir(entry)
         for name in files:
             entry = ZipInfo(name)  # Stable timestamps for repeatable checksums.
             entry.create_system = 3
