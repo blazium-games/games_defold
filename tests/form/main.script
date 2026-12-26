@@ -1,0 +1,34 @@
+-- Draws a small game and opens the form. tools/test_form.py presses the keys and reads the output.
+function init(self)
+    msg.post(".", "acquire_input_focus")
+    msg.post("@render:", "clear_color", { color = vmath.vector4(0.1, 0.45, 0.2, 1) })
+    blazium.games.configure_analytics({ app_id = "11111111-1111-4111-8111-111111111111", build_id = "build-7" })
+    self.frame = 0
+end
+
+function update(self, dt)
+    self.frame = self.frame + 1
+    for i = 0, 20 do
+        msg.post("@render:", "draw_line", { start_point = vmath.vector3(i * 80, 0, 0), end_point = vmath.vector3(1600 - i * 80, 900, 0), color = vmath.vector4(1, 0.8, 0.1, 1) })
+    end
+    if self.frame == 60 or self.reopen == self.frame then
+        msg.post("/form#form", "open_bug_form", { details = "level: 3", log = "last line of the game" })
+        print("TEST opened")
+    end
+end
+
+function on_message(self, message_id, message)
+    if message_id == hash("bug_form_answer") then
+        print("TEST answer " .. message.state .. " " .. message.bug_uid .. " " .. message.code .. " waiting " ..
+            json.decode(blazium.games.saved_bug_reports()).data.waiting)
+    elseif message_id == hash("bug_form_closed") then
+        print("TEST closed")
+        self.reopen = self.frame + 30
+    end
+end
+
+function on_input(self, action_id, action)
+    if action.pressed then
+        print("TEST the game got " .. tostring(action_id))
+    end
+end
