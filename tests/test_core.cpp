@@ -537,6 +537,97 @@ int main() {
         std::filesystem::remove_all(dir, ec);
     }
 
+    // The engine sends on its own thread, and a debug engine sends each event at once as a test.
+    {
+        const auto dir = std::filesystem::temp_directory_path() / ("blazium_defold_async_" + blazium::new_random_hex32());
+        std::error_code ec;
+        std::vector<blazium::HttpRequest> sent;
+        std::vector<std::function<void(const blazium::HttpResponse&)>> waiting;
+        std::vector<std::string> lines;
+        blazium::Client game;
+        game.set_http([&](const blazium::HttpRequest& request, std::function<void(const blazium::HttpResponse&)> done) {
+            sent.push_back(request);
+            waiting.push_back(std::move(done));
+            return true;
+        });
+        game.set_log([&](bool warning, const std::string& line) { lines.push_back((warning ? "W " : "I ") + line); });
+        const int64_t start = 1798070400000LL;
+        auto run = [&](const std::string& name, const std::string& args, int64_t now) {
+            blazium::CallInput input;
+            input.table = "games";
+            input.name = name;
+            input.args_json = args;
+            input.now_ms = now;
+            return game.call(input, nullptr);
+        };
+        auto has = [](const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; };
+        auto answer = [&](size_t i, int status, const std::string& body) {
+            blazium::HttpResponse r;
+            r.status = status;
+            r.body = body;
+            waiting[i](r);
+        };
+        const std::string setup = "{\"storage_dir\":\"" + dir.generic_string() +
+                                  "\",\"app_id\":\"11111111-1111-4111-8111-111111111111\",\"build_id\":\"b1\",\"require_consent\":true}";
+        run("configure_analytics", setup, start);
+        run("track", "{\"name\":\"too_early\"}", start);
+        game.update(start + 100000);
+        expect(sent.empty(), "nothing is sent before consent");
+        run("set_consent", "{\"analytics\":true}", start);
+
+        run("track", "{\"name\":\"one\"}", start);
+        game.update(start + 120000);
+        expect(sent.size() == 1 && !has(sent[0].body, "editor_test"), "a player's events go out by themselves and are no tests");
+        run("track", "{\"name\":\"two\"}", start + 121000);
+        game.update(start + 300000);
+        expect(sent.size() == 1, "only one request at a time");
+        answer(0, 0, "");
+        game.update(start + 300000);
+        expect(sent.size() == 1, "a failure waits before the next try");
+        game.update(start + 361000);
+        expect(sent.size() == 2 && has(sent[1].body, "\"one\"") && has(sent[1].body, "\"two\""), "events of a failed request are sent again");
+        run("track", "{\"name\":\"three\"}", start + 362000);
+        answer(1, 202, "{\"ok\":true,\"count\":2,\"rejected\":[]}");
+        game.update(start + 363000);
+        expect(has(run("analytics_state", "{}", start + 363000).data_json, "\"queued\":1"), "only the answered events leave the queue");
+        expect(lines.empty(), "a player's game logs no answers");
+        const auto flushed = run("flush", "{}", start + 364000);
+        expect(flushed.ok && has(flushed.data_json, "\"sending\":1") && sent.size() == 3, "flush sends at once and does not wait");
+        answer(2, 202, "{\"ok\":true,\"count\":1,\"rejected\":[]}");
+        game.update(start + 364500);
+
+        game.set_debug_engine(true);
+        run("level_complete", "{\"level\":\"1\"}", start + 365000);
+        expect(sent.size() == 4 && has(sent[3].body, "\"editor_test\":true"), "a debug engine sends at once, as a test");
+        run("track", "{\"name\":\"boss_killed\"}", start + 365000);
+        answer(3, 202, "{\"ok\":true,\"rejected\":[],\"results\":[{\"index\":0,\"event\":\"level_complete\",\"ok\":true,\"warnings\":"
+                       "[{\"field\":\"scroe\",\"message\":\"level_complete has no field scroe. Did you mean score?\"}]}]}");
+        game.update(start + 365100);
+        expect(lines.size() == 1 && lines[0] == "W [Blazium test] level_complete: accepted, but level_complete has no field scroe. Did you mean score?",
+               "the log names the misspelled field");
+        expect(sent.size() == 5, "the next test follows right after the answer");
+        answer(4, 202, "{\"ok\":true,\"rejected\":[{\"index\":0,\"code\":4158,\"message\":\"boss_killed is not registered.\"}],\"results\":[{\"index\":0,\"ok\":false}]}");
+        game.update(start + 365200);
+        expect(lines.size() == 2 && lines[1] == "W [Blazium test] boss_killed: refused. boss_killed is not registered.", "the log says why an event was refused");
+        run("track", "{\"name\":\"four\"}", start + 366000);
+        answer(5, 401, "{\"error\":{\"code\":4010,\"message\":\"Unknown build\"}}");
+        game.update(start + 366100);
+        game.update(start + 366200);
+        expect(lines.size() == 3 && lines[2] == "W [Blazium test] four: not sent. Unknown build", "the log explains a wrong build");
+        expect(sent.size() == 6, "a wrong build is not tried again for each frame");
+
+        run("set_consent", "{\"analytics\":false}", start + 367000);
+        game.update(start + 900000);
+        expect(sent.size() == 6, "nothing is sent after consent is taken back");
+        run("set_consent", "{\"analytics\":true}", start + 900000);
+        run("configure_analytics", "{\"editor_test\":false}", start + 900000);
+        run("track", "{\"name\":\"five\"}", start + 900000);
+        expect(sent.size() == 6, "editor_test = false waits like a player's game");
+        run("flush", "{}", start + 901000);
+        expect(sent.size() == 7 && has(sent[6].body, "\"debug_build\":true") && !has(sent[6].body, "editor_test"), "and still says that it is a debug build");
+        std::filesystem::remove_all(dir, ec);
+    }
+
     // Bug reports.
     {
         const std::string app = "11111111-1111-4111-8111-111111111111";

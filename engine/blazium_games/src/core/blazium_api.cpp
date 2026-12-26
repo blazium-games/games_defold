@@ -677,34 +677,29 @@ std::vector<std::string> split_json_array_items(const std::string& json_arr) {
     return items;
 }
 
-std::vector<int> parse_rejected_indices(const std::string& response_body) {
-    std::vector<int> indices;
-    const auto rej = response_body.find("\"rejected\"");
-    if (rej == std::string::npos) {
-        return indices;
+// The rows of a list in the service's answer, such as "rejected" or "results".
+std::vector<std::vector<std::pair<std::string, std::string>>> answer_rows(const std::string& body, const std::string& list) {
+    std::vector<std::vector<std::pair<std::string, std::string>>> rows;
+    const auto pairs = parse_top_level_object(body);
+    std::string raw;
+    if (!find_raw_field(pairs, list, raw)) {
+        std::string data;
+        if (!find_raw_field(pairs, "data", data) || !find_raw_field(parse_top_level_object(data), list, raw)) {
+            return rows;
+        }
     }
-    size_t pos = rej;
-    while (true) {
-        pos = response_body.find("\"index\"", pos);
-        if (pos == std::string::npos) {
-            break;
+    for (const auto& item : split_json_array_items(raw)) {
+        if (item[0] == '{') {
+            rows.push_back(parse_top_level_object(item));
         }
-        const auto colon = response_body.find(':', pos + 7);
-        if (colon == std::string::npos) {
-            break;
-        }
-        auto num = response_body.find_first_not_of(" \t", colon + 1);
-        if (num == std::string::npos) {
-            break;
-        }
-        char* end = nullptr;
-        const long idx = std::strtol(response_body.c_str() + num, &end, 10);
-        if (end != response_body.c_str() + num && idx >= 0) {
-            indices.push_back(static_cast<int>(idx));
-        }
-        pos = num + 1;
     }
-    return indices;
+    return rows;
+}
+
+std::string service_message(const std::string& body) {
+    std::string error;
+    find_raw_field(parse_top_level_object(body), "error", error);
+    return !error.empty() && error[0] == '{' ? find_string_field(parse_top_level_object(error), "message") : unquote_json_string(error);
 }
 
 } // namespace
@@ -1309,7 +1304,7 @@ Result Client::enqueue_analytics_event(const std::string& event_name,
     prune_and_cap_queue(now_sec);
     save_queue_to_disk();
 
-    if (queue_.size() >= flush_threshold_ && !app_id_.empty() && !build_id_.empty()) {
+    if ((editor_test_ || queue_.size() >= flush_threshold_) && !app_id_.empty() && !build_id_.empty()) {
         flush_analytics_queue(now_sec * 1000, false);
     }
 
@@ -1320,9 +1315,190 @@ Result Client::enqueue_analytics_event(const std::string& event_name,
     return ok_data(res.str());
 }
 
+// One request with events. A network thread may finish it, so it has its own lock.
+struct EventBatch {
+    std::mutex lock;
+    bool done = false;
+    HttpResponse response;
+    std::vector<std::pair<std::string, std::string>> events; // id and name
+};
+
+HttpRequest Client::next_batch(int64_t now_sec, std::vector<std::pair<std::string, std::string>>& events) const {
+    const std::string app = game_uid_for_events();
+    const bool use_public = !app.empty() && !build_id_.empty();
+    std::ostringstream body;
+    body << "{\"partial\":true";
+    // The service corrects the event times when this clock is wrong.
+    if (use_public) body << ",\"sent_at\":" << now_sec;
+    if (editor_) body << ",\"editor\":true";
+    if (debug_build_) body << ",\"debug_build\":true";
+    if (editor_test_) body << ",\"editor_test\":true";
+    if (!use_public) {
+        body << ",\"kind\":\"events\",\"request_id\":" << json_quote(new_random_hex32());
+    }
+    body << ",\"events\":[";
+    size_t used_bytes = 64;
+    for (const auto& queued : queue_) {
+        if (events.size() >= kMaxBatchEvents) {
+            break;
+        }
+        const size_t add = queued.payload_json.size() + (events.empty() ? 0 : 1);
+        if (!events.empty() && used_bytes + add > kMaxRequestBytes) {
+            break;
+        }
+        if (!events.empty()) body << ",";
+        body << queued.payload_json;
+        used_bytes += add;
+        events.emplace_back(queued.event_id, queued.event_name);
+    }
+    body << "]}";
+
+    HttpRequest req;
+    req.method = "POST";
+    req.body = body.str();
+    req.headers["Content-Type"] = "application/json";
+    req.headers["Accept"] = "application/json";
+    if (use_public) {
+        req.url = endpoint_;
+        req.headers["X-App-Id"] = app;
+        req.headers["X-Build-Id"] = build_id_;
+    } else {
+        req.url = "https://api.blazium.online/api/v1/private/player/progress";
+        req.authorization = "Bearer " + connect_jwt_;
+    }
+    return req;
+}
+
+// Takes the answered events out of the queue. A failure that may pass keeps them and sets the next try.
+Result Client::settle_batch(const std::vector<std::pair<std::string, std::string>>& events, const HttpResponse& resp, int64_t now_ms,
+                            size_t& sent, size_t& rejected) {
+    const auto refused = answer_rows(resp.body, "rejected");
+    if (editor_test_ && log_) {
+        log_test_answer(events, resp);
+    }
+    std::set<std::string> drop;
+    Result out = ok_data("{}");
+    if (resp.status >= 200 && resp.status < 300) {
+        retry_failures_ = 0;
+        next_retry_ms_ = 0;
+        rejected += refused.size();
+        sent += events.size();
+        for (const auto& ev : events) drop.insert(ev.first);
+    } else if (resp.status == 0 || resp.status == 429 || resp.status >= 500) {
+        ++retry_failures_;
+        next_retry_ms_ = now_ms + (resp.retry_after_seconds > 0
+                                       ? static_cast<int64_t>(resp.retry_after_seconds) * 1000
+                                       : std::min<int64_t>(60000, 1000LL * (1LL << std::min(6, retry_failures_ - 1))));
+        const std::string code = resp.status == 429 ? "RATE_LIMITED" : (resp.status == 0 ? "NETWORK" : "SERVER_ERROR");
+        out = fail(code, resp.body.empty() ? "analytics delivery will retry later" : resp.body, true);
+    } else {
+        // Drop only the refused events when the answer names them.
+        for (const auto& row : refused) {
+            int64_t idx = -1;
+            if (find_int64_field(row, "index", idx) && idx >= 0 && static_cast<size_t>(idx) < events.size()) {
+                drop.insert(events[static_cast<size_t>(idx)].first);
+            }
+        }
+        if (!drop.empty()) {
+            rejected += drop.size();
+        } else if (resp.status == 400 || resp.status == 413) {
+            for (const auto& ev : events) drop.insert(ev.first);
+            rejected += events.size();
+            out = fail("BAD_REQUEST", resp.body.empty() ? "analytics batch refused" : resp.body, false);
+        } else {
+            next_retry_ms_ = now_ms + 60000;
+            out = fail("AUTH_REQUIRED", resp.body.empty() ? "analytics credentials refused" : resp.body, false);
+        }
+    }
+    queue_.erase(std::remove_if(queue_.begin(), queue_.end(), [&](const QueuedEvent& ev) { return drop.count(ev.event_id) > 0; }),
+                 queue_.end());
+    save_queue_to_disk();
+    return out;
+}
+
+// In test mode the log says for each event if it was accepted, and names a misspelled field.
+void Client::log_test_answer(const std::vector<std::pair<std::string, std::string>>& events, const HttpResponse& resp) const {
+    std::map<int64_t, std::string> refused;
+    std::map<int64_t, std::string> hints;
+    int64_t idx = -1;
+    for (const auto& row : answer_rows(resp.body, "rejected")) {
+        if (find_int64_field(row, "index", idx)) {
+            const std::string why = find_string_field(row, "message");
+            refused[idx] = why.empty() ? "The service refused it." : why;
+        }
+    }
+    for (const auto& row : answer_rows(resp.body, "results")) {
+        std::string raw;
+        if (!find_int64_field(row, "index", idx) || !find_raw_field(row, "warnings", raw)) {
+            continue;
+        }
+        for (const auto& item : split_json_array_items(raw)) {
+            const std::string hint = find_string_field(parse_top_level_object(item), "message");
+            if (!hint.empty()) hints[idx] += " " + hint;
+        }
+    }
+    const bool stored = resp.status >= 200 && resp.status < 300;
+    if (!stored && refused.empty()) {
+        std::string why = resp.status == 0 ? "The service could not be reached." : service_message(resp.body);
+        if (why.empty()) why = "The service answered " + std::to_string(resp.status) + ".";
+        log_(true, "[Blazium test] " + (events.empty() ? std::string("events") : events[0].second) + ": not sent. " + why);
+        return;
+    }
+    for (size_t i = 0; i < events.size(); ++i) {
+        const std::string line = "[Blazium test] " + events[i].second + ": ";
+        const int64_t at = static_cast<int64_t>(i);
+        if (refused.count(at)) {
+            log_(true, line + "refused. " + refused[at]);
+        } else if (stored && hints.count(at)) {
+            log_(true, line + "accepted, but" + hints[at]);
+        } else if (stored) {
+            log_(false, line + "accepted.");
+        }
+    }
+}
+
+void Client::take_batch_answer(int64_t now_ms) {
+    if (!sending_) {
+        return;
+    }
+    HttpResponse response;
+    {
+        std::lock_guard<std::mutex> hold(sending_->lock);
+        if (!sending_->done) {
+            return;
+        }
+        response = sending_->response;
+    }
+    const auto batch = std::move(sending_);
+    sending_.reset();
+    size_t sent = 0;
+    size_t rejected = 0;
+    settle_batch(batch->events, response, now_ms, sent, rejected);
+}
+
+// Called for each frame of a desktop or phone game. Sends waiting events once a minute, and at once in test mode.
+void Client::update(int64_t now_ms) {
+    if (!analytics_loaded_ || !http_) {
+        return;
+    }
+    now_ms = current_unix_ms(now_ms);
+    take_batch_answer(now_ms);
+    if (sending_ || queue_.empty() || now_ms < next_retry_ms_) {
+        return;
+    }
+    if (!editor_test_ && queue_.size() < flush_threshold_ && now_ms - last_send_ms_ < 60000) {
+        return;
+    }
+    if ((game_uid_for_events().empty() || build_id_.empty()) && connect_jwt_.empty()) {
+        return;
+    }
+    flush_analytics_queue(now_ms, false);
+}
+
 Result Client::flush_analytics_queue(int64_t now_ms, bool force) {
     const int64_t now_sec = now_ms / 1000;
     ensure_analytics_loaded(now_sec);
+    take_batch_answer(now_ms);
     if (!consent_allows_tracking()) {
         return ok_data("{\"sent\":0,\"accepted\":0,\"rejected\":0,\"queued\":0}");
     }
@@ -1336,103 +1512,41 @@ Result Client::flush_analytics_queue(int64_t now_ms, bool force) {
         ss << "{\"sent\":0,\"accepted\":0,\"rejected\":0,\"queued\":" << queue_.size() << ",\"backoff\":true}";
         return ok_data(ss.str());
     }
-    const std::string effective_app = !app_id_.empty() ? app_id_ : connect_game_uid_;
-    const bool use_public = !effective_app.empty() && !build_id_.empty();
-    if (!use_public && connect_jwt_.empty()) {
+    if ((game_uid_for_events().empty() || build_id_.empty()) && connect_jwt_.empty()) {
         return fail("BAD_REQUEST", "app_id and build_id are required to flush analytics");
+    }
+
+    if (http_) {
+        // The engine sends on its own thread. update() takes the answer.
+        if (!sending_) {
+            auto batch = std::make_shared<EventBatch>();
+            const HttpRequest req = next_batch(now_sec, batch->events);
+            last_send_ms_ = now_ms;
+            sending_ = batch;
+            const bool started = http_(req, [batch](const HttpResponse& response) {
+                std::lock_guard<std::mutex> hold(batch->lock);
+                batch->response = response;
+                batch->done = true;
+            });
+            if (!started) {
+                std::lock_guard<std::mutex> hold(batch->lock);
+                batch->done = true;
+            }
+        }
+        std::ostringstream ss;
+        ss << "{\"sent\":0,\"accepted\":0,\"rejected\":0,\"queued\":" << queue_.size() << ",\"sending\":" << sending_->events.size() << "}";
+        return ok_data(ss.str());
     }
 
     size_t total_sent = 0;
     size_t total_rejected = 0;
     for (int round = 0; round < 10 && !queue_.empty(); ++round) {
-        std::ostringstream body;
-        body << "{\"partial\":true";
-        // The service corrects the event times when this clock is wrong.
-        if (use_public) body << ",\"sent_at\":" << now_sec;
-        if (editor_) body << ",\"editor\":true";
-        if (debug_build_) body << ",\"debug_build\":true";
-        if (editor_test_) body << ",\"editor_test\":true";
-        if (!use_public) {
-            body << ",\"kind\":\"events\",\"request_id\":" << json_quote(new_random_hex32());
+        std::vector<std::pair<std::string, std::string>> events;
+        const HttpRequest req = next_batch(now_sec, events);
+        const Result settled = settle_batch(events, send_(req), now_ms, total_sent, total_rejected);
+        if (!settled.ok) {
+            return settled;
         }
-        body << ",\"events\":[";
-        size_t batch_count = 0;
-        size_t used_bytes = 64;
-        for (size_t i = 0; i < queue_.size() && batch_count < kMaxBatchEvents; ++i) {
-            const size_t add = queue_[i].payload_json.size() + (batch_count > 0 ? 1 : 0);
-            if (batch_count > 0 && used_bytes + add > kMaxRequestBytes) {
-                break;
-            }
-            if (batch_count > 0) body << ",";
-            body << queue_[i].payload_json;
-            used_bytes += add;
-            ++batch_count;
-        }
-        body << "]}";
-        if (batch_count == 0) {
-            break;
-        }
-
-        HttpRequest req;
-        req.method = "POST";
-        req.body = body.str();
-        req.headers["Content-Type"] = "application/json";
-        req.headers["Accept"] = "application/json";
-        if (use_public) {
-            req.url = endpoint_;
-            req.headers["X-App-Id"] = effective_app;
-            req.headers["X-Build-Id"] = build_id_;
-        } else {
-            req.url = "https://api.blazium.online/api/v1/private/player/progress";
-            req.authorization = "Bearer " + connect_jwt_;
-        }
-
-        const HttpResponse resp = send_(req);
-        if (resp.status >= 200 && resp.status < 300) {
-            retry_failures_ = 0;
-            next_retry_ms_ = 0;
-            const auto rej = parse_rejected_indices(resp.body);
-            total_rejected += rej.size();
-            total_sent += batch_count;
-            queue_.erase(queue_.begin(), queue_.begin() + static_cast<std::ptrdiff_t>(batch_count));
-            save_queue_to_disk();
-            continue;
-        }
-        if (resp.status == 0 || resp.status == 429 || resp.status >= 500) {
-            ++retry_failures_;
-            int64_t wait_ms = resp.retry_after_seconds > 0
-                                  ? static_cast<int64_t>(resp.retry_after_seconds) * 1000
-                                  : std::min<int64_t>(60000, 1000LL * (1LL << std::min(6, retry_failures_ - 1)));
-            next_retry_ms_ = now_ms + wait_ms;
-            save_queue_to_disk();
-            const std::string code = resp.status == 429 ? "RATE_LIMITED" : (resp.status == 0 ? "NETWORK" : "SERVER_ERROR");
-            return fail(code, resp.body.empty() ? "analytics delivery will retry later" : resp.body, true);
-        }
-        // 4xx with partial rejected indices: drop only refused rows.
-        const auto rej = parse_rejected_indices(resp.body);
-        if (!rej.empty()) {
-            std::set<size_t> drop;
-            for (int idx : rej) {
-                if (idx >= 0 && static_cast<size_t>(idx) < batch_count) {
-                    drop.insert(static_cast<size_t>(idx));
-                }
-            }
-            if (!drop.empty()) {
-                for (auto it = drop.rbegin(); it != drop.rend(); ++it) {
-                    queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(*it));
-                }
-                total_rejected += drop.size();
-                save_queue_to_disk();
-                continue;
-            }
-        }
-        if (resp.status == 400 || resp.status == 413) {
-            queue_.erase(queue_.begin(), queue_.begin() + static_cast<std::ptrdiff_t>(batch_count));
-            total_rejected += batch_count;
-            save_queue_to_disk();
-            return fail("BAD_REQUEST", resp.body.empty() ? "analytics batch refused" : resp.body, false);
-        }
-        return fail("AUTH_REQUIRED", resp.body.empty() ? "analytics credentials refused" : resp.body, false);
     }
 
     const size_t accepted = total_sent >= total_rejected ? (total_sent - total_rejected) : 0;
@@ -2329,9 +2443,7 @@ struct BugReport {
         state = "failed";
         retryable = status == 0 || status == 429 || status >= 500;
         code = status == 0 ? "NETWORK" : "http_" + std::to_string(status);
-        std::string error;
-        find_raw_field(pairs, "error", error);
-        message = !error.empty() && error[0] == '{' ? find_string_field(parse_top_level_object(error), "message") : unquote_json_string(error);
+        message = service_message(body);
         if (message.empty()) {
             message = status == 0 ? "the service could not be reached" : "the report was refused";
         }
@@ -2455,6 +2567,15 @@ bool valid_send_key(const std::string& key) {
 
 void Client::set_http(HttpStart http) {
     http_ = std::move(http);
+}
+
+void Client::set_log(std::function<void(bool, const std::string&)> log) {
+    log_ = std::move(log);
+}
+
+void Client::set_debug_engine(bool debug) {
+    debug_build_ = debug;
+    editor_test_ = debug;
 }
 
 // Sends one report: through the page in the browser, through the launcher when the library is ready,

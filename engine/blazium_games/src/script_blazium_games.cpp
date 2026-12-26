@@ -11,6 +11,7 @@
 
 #include <dmsdk/dlib/http.h>
 #include <dmsdk/sdk.h>
+#include <dlib/dlib.h>
 
 #include <functional>
 #include <string>
@@ -83,10 +84,23 @@ static dmExtension::Result Initialize(dmExtension::Params* params) {
             return StartHttp(service, request, std::move(done));
         });
     }
+    g_Client.set_debug_engine(dLib::IsDebugMode());
+    g_Client.set_log([](bool warning, const std::string& line) {
+        if (warning) {
+            dmLogWarning("%s", line.c_str());
+        } else {
+            dmLogInfo("%s", line.c_str());
+        }
+    });
     BlaziumGames_SetRuntime(&g_Client, 0, false);
     BlaziumGames_Register(params->m_L);
     g_Ready = 1;
     dmLogInfo("blazium_games: registered");
+    return dmExtension::RESULT_OK;
+}
+
+static dmExtension::Result Update(dmExtension::Params*) {
+    g_Client.update();
     return dmExtension::RESULT_OK;
 }
 
@@ -99,6 +113,7 @@ static dmExtension::Result Finalize(dmExtension::Params*) {
 
 static dmExtension::Result RegisterExtension(dmExtension::HExtension extension) {
     dmExtension::SetInitializeFn(extension, Initialize);
+    dmExtension::SetUpdateFn(extension, Update);
     dmExtension::SetFinalizeFn(extension, Finalize);
     return dmExtension::RESULT_OK;
 }
