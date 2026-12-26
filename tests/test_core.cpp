@@ -568,7 +568,7 @@ int main() {
             waiting[i](r);
         };
         const std::string setup = "{\"storage_dir\":\"" + dir.generic_string() +
-                                  "\",\"app_id\":\"11111111-1111-4111-8111-111111111111\",\"build_id\":\"b1\",\"require_consent\":true}";
+                                  "\",\"app_id\":\"11111111-1111-4111-8111-111111111111\",\"build_id\":\"b1\"}";
         run("configure_analytics", setup, start);
         run("track", "{\"name\":\"too_early\"}", start);
         game.update(start + 100000);

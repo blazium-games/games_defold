@@ -246,7 +246,7 @@ private:
     std::string storage_dir_;
     bool analytics_loaded_ = false;
     ConsentState consent_ = ConsentState::Unknown;
-    bool require_consent_ = false;
+    bool require_consent_ = true;
     std::string app_id_;
     std::string build_id_;
     std::string app_version_;
