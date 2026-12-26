@@ -1,24 +1,112 @@
-name: CI
+name: Native extension
 
 on:
   push:
-    branches: [main, master]
+    branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: defold-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   core:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build --config Release
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Package the extension
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            git merge-base --is-ancestor HEAD origin/main
+            python3 tools/package.py --tag "$GITHUB_REF_NAME"
+          else
+            python3 tools/package.py
+          fi
+          python3 -m unittest discover -s tests -p test_package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blazium-games
+          path: |
+            dist/blazium-games.zip
+            dist/blazium-games.zip.sha256
+          if-no-files-found: error
+
+  consumer:
+    name: Defold / ${{ matrix.target }}
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        target: [x86_64-linux, x86_64-win32, arm64-macos, x86_64-macos, arm64-ios, arm64-android, wasm-web, wasm_pthread-web]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: blazium-games
+          path: dist
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - name: Get official Defold 1.14.2 and verify both inputs
+        run: |
+          (cd dist && sha256sum -c blazium-games.zip.sha256)
+          curl --fail --location --retry 3 https://github.com/defold/defold/releases/download/1.14.2/bob.jar -o "$RUNNER_TEMP/bob.jar"
+          echo "360254ced485cd1ed35c56143acefc3954ee3753745e110699643c9fc9cdf7c9  $RUNNER_TEMP/bob.jar" | sha256sum -c -
+      - name: Resolve the ZIP in an empty project and build with Defold
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          flags=()
+          if [[ "$TARGET" == x86_64-linux ]]; then flags+=(--smoke); fi
+          python3 tools/build_consumer.py "$RUNNER_TEMP/bob.jar" "$TARGET" "${flags[@]}"
+
+  release:
+    needs: [core, package, consumer]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: blazium-games
+          path: dist
+      - name: Publish the tested ZIP and checksum
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c blazium-games.zip.sha256
+          gh release create "$GITHUB_REF_NAME" --verify-tag --repo "$GITHUB_REPOSITORY" --generate-notes \
+            blazium-games.zip blazium-games.zip.sha256

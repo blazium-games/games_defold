@@ -7,9 +7,12 @@
 // You may obtain a copy of the License, together with FAQs at
 // https://www.defold.com/license
 
+#if defined(__EMSCRIPTEN__)
+
 #include "blazium_bind.h"
 
-#include <dmsdk/sdk.h>
+#include <dmsdk/extension/extension.hpp>
+#include <dmsdk/dlib/log.h>
 
 #include <cstdlib>
 #include <cstring>
@@ -86,3 +89,5 @@ static dmExtension::Result RegisterExtension(dmExtension::HExtension extension) 
 }
 
 DM_DECLARE_EXTENSION(BlaziumGamesExt, RegisterExtension, 0)
+
+#endif

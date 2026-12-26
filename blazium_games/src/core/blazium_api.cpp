@@ -802,14 +802,17 @@ SapiAttempt sapi_attempt(int status, int attempt, int max_retries) {
 }
 
 std::string new_random_hex32() {
-    static std::atomic<uint64_t> counter{1};
     uint32_t words[4] = {};
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     try {
+#endif
         std::random_device rd;
         for (int i = 0; i < 4; ++i) {
             words[i] = rd();
         }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     } catch (...) {
+        static std::atomic<uint64_t> counter{1};
         const uint64_t t = static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
         const uint64_t c = counter.fetch_add(1);
         std::mt19937_64 gen(t ^ (c * 0x9e3779b97f4a7c15ULL));
@@ -820,6 +823,7 @@ std::string new_random_hex32() {
         words[2] = static_cast<uint32_t>(b >> 32);
         words[3] = static_cast<uint32_t>(b & 0xffffffffu);
     }
+#endif
     char buf[33];
     std::snprintf(buf, sizeof(buf), "%08x%08x%08x%08x", words[0], words[1], words[2], words[3]);
     return std::string(buf, 32);
@@ -2897,10 +2901,10 @@ Result Client::call(const CallInput& in, Host* host) {
                 if (!token.empty()) {
                     int seconds = 600;
                     if (!expires.empty()) {
-                        try {
-                            seconds = std::stoi(expires);
-                        } catch (...) {
-                            seconds = 600;
+                        char* end = nullptr;
+                        const long parsed = std::strtol(expires.c_str(), &end, 10);
+                        if (end != expires.c_str() && *end == 0 && parsed > 0 && parsed <= INT32_MAX) {
+                            seconds = static_cast<int>(parsed);
                         }
                     }
                     tokens_.put(audience, token, seconds, in.now_ms);

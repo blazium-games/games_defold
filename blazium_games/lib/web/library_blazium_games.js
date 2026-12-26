@@ -1,4 +1,4 @@
-// HTML5 bridge for the Blazium engine library. The play origin loads /blazium-sdk.js.
+// HTML5 bridge for the Blazium Games native extension. The play origin loads /blazium-sdk.js.
 // This file only talks to window.Blazium and POST /blazium/token.
 
 var LibraryBlaziumGames = {

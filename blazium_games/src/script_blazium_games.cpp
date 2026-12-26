@@ -7,17 +7,18 @@
 // You may obtain a copy of the License, together with FAQs at
 // https://www.defold.com/license
 
+#if !defined(__EMSCRIPTEN__)
+
 #include "blazium_bind.h"
 
 #include <dmsdk/dlib/http.h>
-#include <dmsdk/sdk.h>
-#include <dlib/dlib.h>
+#include <dmsdk/extension/extension.hpp>
+#include <dmsdk/dlib/log.h>
 
 #include <functional>
 #include <string>
 
 static blazium::Client g_Client;
-static int g_Ready = 0;
 
 namespace {
 
@@ -84,7 +85,11 @@ static dmExtension::Result Initialize(dmExtension::Params* params) {
             return StartHttp(service, request, std::move(done));
         });
     }
-    g_Client.set_debug_engine(dLib::IsDebugMode());
+#ifdef DM_DEBUG
+    g_Client.set_debug_engine(true);
+#else
+    g_Client.set_debug_engine(false);
+#endif
     g_Client.set_log([](bool warning, const std::string& line) {
         if (warning) {
             dmLogWarning("%s", line.c_str());
@@ -94,7 +99,6 @@ static dmExtension::Result Initialize(dmExtension::Params* params) {
     });
     BlaziumGames_SetRuntime(&g_Client, 0, false);
     BlaziumGames_Register(params->m_L);
-    g_Ready = 1;
     dmLogInfo("blazium_games: registered");
     return dmExtension::RESULT_OK;
 }
@@ -107,7 +111,6 @@ static dmExtension::Result Update(dmExtension::Params*) {
 static dmExtension::Result Finalize(dmExtension::Params*) {
     g_Client.set_http(blazium::HttpStart());
     BlaziumGames_SetRuntime(0, 0, false);
-    g_Ready = 0;
     return dmExtension::RESULT_OK;
 }
 
@@ -119,3 +122,5 @@ static dmExtension::Result RegisterExtension(dmExtension::HExtension extension) 
 }
 
 DM_DECLARE_EXTENSION(BlaziumGamesExt, RegisterExtension, 0)
+
+#endif

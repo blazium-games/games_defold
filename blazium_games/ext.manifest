@@ -1,0 +1,6 @@
+name: "BlaziumGamesExt"
+
+platforms:
+    common:
+        context:
+            flags: ["-std=c++17"]

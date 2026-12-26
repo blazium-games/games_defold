@@ -9,7 +9,7 @@
 
 #include "blazium_bind.h"
 
-#include <dmsdk/sdk.h>
+#include <dmsdk/script/script.h>
 
 #include <cmath>
 #include <cstdio>
