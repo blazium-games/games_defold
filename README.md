@@ -15,7 +15,6 @@ blazium.games.configure_analytics({
     app_id = "GAME_UID",
     build_id = "BUILD_UID",
     app_version = "1.0.0",
-    require_consent = true,
 })
 
 -- Save a persistent random install id on disk only after consent.
@@ -28,7 +27,22 @@ blazium.games.flush()
 ```
 
 - `queue_event` and all typed event calls (`track`, `level_start`, `level_complete`, `level_fail`, `currency_earned`, `currency_spent`, `item_acquired`, `item_used`, `match_start`, `match_end`, `tutorial_step`, `ui_action`, `purchase`, `ad_event`, `error_event`, `screen`, `start_session`, `end_session`) write to a bounded disk-backed queue (`analytics_queue.jsonl`, up to 5 MiB / 7 days, dropping free events before sessions and purchases) and deliver batches to `POST /api/v1/public/events` with `X-App-Id`, `X-Build-Id`, and `partial: true`.
+- Nothing is stored or sent before `set_consent(true)`, and nothing after a refusal. With `require_consent = false` in `configure_analytics`, events without an install id are sent until the player answers. Use that only where the law and your privacy policy allow it.
 - After `set_consent(true)`, a random 32-character hex `install_id` is saved in `analytics_state.json` and reused across restarts so multiple launches of the game count as one player. Calling `set_consent(false)` or `delete_my_data()` empties the queue and deletes the saved `install_id`.
+- On desktop and phones the queue is sent once a minute, when it holds 50 events, and when the game calls `flush`. `flush` returns at once: `sending` is the number of events on their way, and they stay in the queue until the service has answered.
+
+### Test mode
+
+The Defold editor runs a debug engine. There, each event is sent at once as a test, and the console says what the service thinks of it:
+
+```
+[Blazium test] level_complete: accepted, but level_complete has no field scroe. Did you mean score?
+```
+
+- Tests do not count as players. A debug bundle also runs in test mode.
+- Call `configure_analytics` with `editor_test = false` to turn it off. The events of a debug engine still do not count as players.
+- The events still need the `app_id` and `build_id`, and the player's consent.
+- In the browser, the page's SDK sends the events. Test mode there is `editor_test: true` of that SDK.
 
 ## Bug reports
 
