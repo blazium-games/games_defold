@@ -111,6 +111,7 @@ msg.post("/bug_form#form", "open_bug_form", {
 - Call `configure_analytics` first, or sign the player in, as for `report_bug`.
 - The form takes a picture of the game before it opens, and shows it. **The picture and the technical details are off until the player ticks them, and nothing is sent before the player presses Send.**
 - The technical details are the time, the engine, the system, the window size, the language, and the `details` and `log` that you give. Do not put passwords or personal data in them.
+- When you give `details`, the checkbox also names "a note from the game" (the texts `details_note` and `details_log_note`).
 - Without a connection the report is kept and sent later, as above.
 - The form needs these actions in your input bindings: `touch`, `text`, `marked_text`, `backspace`, `enter`, `tab`, `shift`, `esc`, `up`, `down`, `left`, `right` and `press`. Copy them from `/blazium_games/bug_form/bug_form.input_binding`, or use that file. Mouse, touch, keyboard and gamepad work.
 - While the form is open it takes all input that comes after its own `acquire_input_focus`. It does not pause the game: do that when you open it.

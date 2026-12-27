@@ -9,6 +9,9 @@ local TEXTS = {
     picture = "Send this picture",
     details = "Send technical details (time, engine, system, window size, language)",
     details_log = "Send technical details (time, engine, system, window size, language, last log lines)",
+    -- Shown when the game gives "details".
+    details_note = "Send technical details (time, engine, system, window size, language, and a note from the game)",
+    details_log_note = "Send technical details (time, engine, system, window size, language, last log lines, and a note from the game)",
     send = "Send",
     cancel = "Cancel",
     close = "Close",
@@ -274,7 +277,7 @@ local function show(self, picture)
     if self.nodes.picture then
         self.controls.picture = choice(self.texts.picture)
     end
-    self.controls.details = choice(self.log ~= "" and self.texts.details_log or self.texts.details)
+    self.controls.details = choice(self.texts["details" .. (self.log ~= "" and "_log" or "") .. (self.extra ~= "" and "_note" or "")])
     self.nodes.status = root(label(self, ""))
     for _, name in ipairs({ "cancel", "send" }) do
         self.controls[name] = { box = root(box(self, self.colors.field)), label = root(label(self, self.texts[name])) }

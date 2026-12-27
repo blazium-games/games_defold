@@ -143,6 +143,11 @@ def main():
                 do("key", "Escape")
                 game.wait("TEST closed", 2)
                 text = game.log.read_text(errors="replace")
+                # The first form has a text of the game, the second has none.
+                labels = [line.split("TEST label ", 1)[1].strip() for line in text.splitlines() if "TEST label Send technical" in line]
+                start = "Send technical details (time, engine, system, window size, language, last log lines"
+                if labels != [start + ", and a note from the game)", start + ")"]:
+                    raise SystemExit(f"Wrong texts for the technical details: {labels}")
                 game.stop()
                 if "waiting 1" not in text or "the game got" in text or "ERROR:SCRIPT" in text or "ERROR:GUI" in text:
                     raise SystemExit(f"Expected one waiting report and no input for the game:\n{text}")
