@@ -7,13 +7,15 @@ const vm = require("node:vm");
 const source = readFileSync("blazium_games/lib/web/library_blazium_games.js", "utf8")
     .replace('{{{ makeDynCall("vii", "callback") }}}', "callback");
 
-function load(origin) {
+function load(origin, page) {
     const library = {};
     const requests = [];
     vm.runInNewContext(source, {
         LibraryManager: { library },
+        BlaziumGamesCalls: { next: 1, done: {} },
         mergeInto: Object.assign,
-        window: { location: { origin } },
+        window: { location: { origin }, Blazium: page },
+        setTimeout: (run) => { if (page) { page.late = run; } },
         lengthBytesUTF8: value => Buffer.byteLength(value),
         stringToUTF8: (value, output) => { output.text = value; },
         UTF8ToString: value => value,
@@ -47,4 +49,54 @@ test("the browser bridge refuses a different origin or path before opening a req
     const url = origin + "/blazium/token";
     assert.equal(library.BlaziumGames_Token(url, "sapi").text, '{"ok":true}');
     assert.deepEqual(requests, [{ method: "POST", url }]);
+});
+
+// A page that answers analytics.getState with `state`. Null means that it does not answer.
+function report(state) {
+    const page = {
+        reports: [],
+        godotCall(method, params, done) {
+            if (method === "analytics.getState") {
+                if (state !== null) {
+                    done(state);
+                }
+                return;
+            }
+            assert.equal(method, "bugs.report");
+            page.reports.push(JSON.parse(params));
+            done('{"ok":true,"data":{"bug_uid":"bug_1"}}');
+        },
+    };
+    const { library } = load("https://game.play.blazium.online", page);
+    page.library = library;
+    page.id = library.BlaziumGames_StartReport('{"message":"stuck \\"here\\"","report_id":"0123456789abcdef"}');
+    return page;
+}
+
+test("a bug report names the play session only after a yes to usage events", () => {
+    const session_id = "0123456789abcdef0123456789abcdef";
+    const answer = (data) => JSON.stringify({ ok: true, data });
+    const plain = { message: 'stuck "here"', report_id: "0123456789abcdef" };
+    const agreed = report(answer({ consent: "granted", session_active: true, session_id }));
+    assert.deepEqual(agreed.reports, [{ ...plain, session_id }]);
+    assert.equal(agreed.library.BlaziumGames_Result(agreed.id).text, '{"ok":true,"data":{"bug_uid":"bug_1"}}');
+    for (const state of [
+        answer({ consent: "unknown", session_active: true, session_id }),
+        answer({ consent: "denied", session_active: true, session_id }),
+        answer({ consent: "granted", session_active: false, session_id }),
+        answer({ consent: "granted", session_active: true, session_id: "player@example.com" }),
+        '{"ok":false,"error":{"code":"BAD_REQUEST"}}',
+        "",
+    ]) {
+        assert.deepEqual(report(state).reports, [plain], state);
+    }
+});
+
+test("a page that does not know its session still gets the bug report, once", () => {
+    const page = report(null);
+    assert.equal(page.reports.length, 0);
+    page.late();
+    page.late();
+    assert.equal(page.reports.length, 1);
+    assert.equal(load("https://game.play.blazium.online").library.BlaziumGames_StartReport("{}"), 0);
 });

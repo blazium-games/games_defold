@@ -117,6 +117,7 @@ end
 - To send a failed report again, call `report_bug` with the same values and its `report_id`. The service then keeps one ticket. The launcher does not take a `report_id` yet.
 - The launcher's library is used when `init` succeeded. Without it the report goes to the service: for the signed-in player, or for a guest with the `app_id` and `build_id` from `configure_analytics`. `restore_session` takes `game_uid` when `configure_analytics` was not called.
 - A picture may be 32 MiB for a signed-in player and 2 MiB for a guest or in the browser.
+- If the player agreed to usage events and a play session runs, the report names that session. You can then see its events next to the ticket. Without that yes, and in a report that was saved for later, there is no session.
 
 ### Reports without a connection
 

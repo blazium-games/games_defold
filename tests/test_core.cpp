@@ -871,6 +871,8 @@ int main() {
             sent.push_back(request);
             return reply;
         });
+        const auto own_dir = std::filesystem::temp_directory_path() / ("blazium_bug_" + blazium::new_random_hex32());
+        bugs.set_storage_dir(own_dir.string()); // no answer of another test
         expect(has(bugs.call(games("bug_report_result", "{}"), nullptr).data_json, "\"state\":\"none\""), "no report yet");
         blazium::Result result = bugs.call(games("report_bug", "{\"message\":\"stuck\"}"), nullptr);
         expect(!result.ok && result.code == "BAD_REQUEST" && sent.empty(), "a report needs the app id and build id");
@@ -917,6 +919,26 @@ int main() {
         result = bugs.call(games("report_bug", "{\"message\":\"m\"}"), nullptr);
         expect(result.ok && has(result.data_json, "bug_2"), "stored for the player");
         expect(sent.back().url == "https://api.blazium.online/api/v1/games/" + app + "/bugs" && sent.back().authorization == "Bearer player-jwt", "player route");
+
+        // The play session goes along only while it runs and after a yes to usage events.
+        auto session = [&](const char* step) {
+            sent.clear();
+            expect(bugs.call(games("report_bug", "{\"message\":\"m\"}"), nullptr).ok && !sent.empty(), step);
+            const std::string body = sent.empty() ? "" : sent.back().body;
+            const std::string head = "name=\"session_id\"\r\n\r\n";
+            const size_t at = body.find(head);
+            return at == std::string::npos ? std::string() : body.substr(at + head.size(), 32);
+        };
+        const std::string run = "0123456789abcdef0123456789abcdef";
+        bugs.call(games("start_session", "{\"session_id\":\"" + run + "\"}"), nullptr);
+        expect(session("a session without an answer").empty(), "no session before the player answered");
+        bugs.call(games("set_consent", "{\"analytics\":false}"), nullptr);
+        expect(session("a session after a no").empty(), "no session after a no");
+        bugs.call(games("set_consent", "{\"analytics\":true}"), nullptr);
+        bugs.call(games("start_session", "{\"session_id\":\"" + run + "\"}"), nullptr);
+        expect(session("a session after a yes") == run, "the running session after a yes");
+        bugs.call(games("end_session", "{}"), nullptr);
+        expect(session("an ended session").empty(), "no session after its end");
 
         // With the engine's network threads the answer comes later.
         std::function<void(const blazium::HttpResponse&)> finish;
@@ -969,6 +991,7 @@ int main() {
         expect(browser.call(web, &page).code == "NO_HOST", "no page");
         std::error_code ignored;
         std::filesystem::remove(shot, ignored);
+        std::filesystem::remove_all(own_dir, ignored);
     }
 
     // Reports without a connection.
