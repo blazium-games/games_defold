@@ -81,9 +81,13 @@ class Game:
         self.output.close()
 
 
-def do(*args):
-    subprocess.run(["xdotool", *map(str, args)], check=True)
-    time.sleep(0.4)
+def do(action, *args):
+    # The engine looks at the keys once a frame, so a slow frame misses a key that xdotool only taps.
+    steps = [step for key in args for step in (("keydown", key), ("keyup", key))] if action == "key" else [(action, *args)]
+    for step in steps:
+        subprocess.run(["xdotool", *map(str, step)], check=True)
+        time.sleep(0.15)
+    time.sleep(0.25)
 
 
 def picture(name):
