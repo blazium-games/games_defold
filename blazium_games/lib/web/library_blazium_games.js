@@ -14,6 +14,72 @@ var LibraryBlaziumGames = {
         return (host && typeof host.godotCall === "function") ? 1 : 0;
     },
 
+    // Only the built-in consent form uses these local commands. The SDK replies
+    // asynchronously, so Lua polls a small projection of the result each frame.
+    $BlaziumConsentState: {seq: 0, pending: false, show: false, selected: false, active: false, scene: ""},
+    $BlaziumConsent__deps: ["$BlaziumConsentState"],
+    $BlaziumConsent: function (host, method, params) {
+        var state = BlaziumConsentState;
+        function answer() {
+            return JSON.stringify({ok: true, pending: state.pending, show: state.show,
+                analytics: state.selected, answered: state.answered === true});
+        }
+        function send(name, args, done) {
+            var seq = ++state.seq;
+            state.pending = true;
+            function receive(json) {
+                if (seq !== state.seq || !state.pending) return;
+                state.pending = false;
+                var result;
+                try { result = JSON.parse(json); } catch (err) { return; }
+                if (result && result.ok === true && result.data) done(result.data);
+            }
+            try { host.godotCall(name, JSON.stringify(args), receive); }
+            catch (err) { receive(""); }
+        }
+        function save(yes) {
+            state.show = state.active = state.selected = false;
+            if (!state.available) return;
+            send("analytics.setConsentFromWindow", {
+                usage: yes, text_version: 2, scene: yes ? state.scene : ""
+            }, function (data) {
+                state.answered = yes ? data.sessions_agreed === true : data.consent === "denied";
+                state.selected = state.active = yes && state.answered;
+            });
+        }
+        if (method === "analytics.screen") {
+            var fields;
+            try { fields = JSON.parse(params); } catch (err) { return; }
+            var scene = fields && (fields.screen || fields.name);
+            if (typeof scene === "string" && scene.trim()) {
+                state.scene = scene.trim().slice(0, 255);
+                if (state.active && state.available) {
+                    host.godotCall("analytics.setScene", JSON.stringify({scene: state.scene}), function () {});
+                }
+            }
+            return;
+        }
+        if (method === "defoldConsent.poll") return answer();
+        if (method === "defoldConsent.cancel") {
+            state.seq++;
+            state.show = state.pending = state.answered = false;
+        } else if (method === "defoldConsent.openV2" || method === "defoldConsent.settingsV2") {
+            state.available = state.answered = state.show = state.selected = false;
+            send("analytics.getState", {}, function (data) {
+                if (data.sessions_available !== true || data.storage_available !== true) return;
+                state.available = true;
+                // A generic analytics grant never checks the box or replays a yes.
+                state.selected = state.active = data.sessions_agreed === true;
+                state.show = method === "defoldConsent.settingsV2" ||
+                    (!state.active && data.consent !== "denied");
+            });
+        } else if (state.show && (method === "defoldConsent.acceptV2" || method === "defoldConsent.decline")) {
+            save(method === "defoldConsent.acceptV2");
+        }
+        return answer();
+    },
+
+    BlaziumGames_Call__deps: ["$BlaziumConsent"],
     BlaziumGames_Call: function (methodPtr, paramsPtr) {
         var host = (typeof window !== "undefined") ? window.Blazium : null;
         var method = UTF8ToString(methodPtr);
@@ -22,7 +88,10 @@ var LibraryBlaziumGames = {
         if (!host || typeof host.godotCall !== "function") {
             text = "{\"ok\":false,\"error\":{\"code\":\"NO_HOST\",\"message\":\"window.Blazium is not available\",\"retryable\":false}}";
         } else {
-            host.godotCall(method, params, function (json) { text = json || ""; });
+            if (method.indexOf("defoldConsent.") === 0 || method === "analytics.screen") {
+                text = BlaziumConsent(host, method, params);
+            }
+            if (!text) host.godotCall(method, params, function (json) { text = json || ""; });
             if (!text) {
                 text = "{\"ok\":false,\"error\":{\"code\":\"TIMEOUT\",\"message\":\"the host did not answer\",\"retryable\":true}}";
             }
