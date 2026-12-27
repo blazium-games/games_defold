@@ -200,6 +200,11 @@ int main() {
                 response.body = "{\"jwt\":\"refreshed-jwt\"}";
             } else if (request.url.find("/steam/") != std::string::npos) {
                 response.body = "{\"jwt\":\"steam-jwt\"}";
+            } else if (request.url.find("/tokens") != std::string::npos) {
+                const bool lobby = request.body.find("lobby") != std::string::npos;
+                response.status = lobby ? 409 : 200;
+                response.body = lobby ? "{\"success\":false,\"error\":{\"code\":4097,\"message\":\"Lobbies are off for this game\"}}"
+                                      : "{\"success\":true,\"data\":{\"ok\":true,\"token\":\"placeholder\",\"expires_in\":899}}";
             } else {
                 response.status = 500;
                 response.body = request.url;
@@ -231,6 +236,15 @@ int main() {
             }
         }
         expect(saw_lobby, "lobby socket receives the auth envelope");
+        blazium::CallInput token;
+        token.table = "games";
+        token.name = "request_scoped_token";
+        token.args_json = "{\"audience\":\"server\"}";
+        const blazium::Result issued = connected.call(token, nullptr);
+        expect(issued.ok && issued.data_json == "{\"ok\":true,\"token\":\"placeholder\",\"expires_in\":899}", "the token is read from the wrapped answer");
+        token.args_json = "{\"audience\":\"lobby\"}";
+        const blazium::Result refused = connected.call(token, nullptr);
+        expect(!refused.ok && refused.message == "Lobbies are off for this game", "a refused token keeps the text of the service");
         blazium::CallInput refresh;
         refresh.table = "games";
         refresh.name = "refresh_session";

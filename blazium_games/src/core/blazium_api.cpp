@@ -2446,6 +2446,19 @@ Result Client::connect_dispatch(const CallInput& in) {
             connect_jwt_ = next;
         }
     }
+    if (in.name == "request_scoped_token") {
+        // The service answers {"success":true,"data":{"token":...}}. The page of a browser game gives the
+        // token without that wrapper, and a game reads both in the same way.
+        const auto pairs = parse_top_level_object(response.body);
+        std::string data;
+        const bool wrapped = find_raw_field(pairs, "data", data) && !data.empty() && data[0] == '{';
+        if (response.status >= 200 && response.status < 300 &&
+            !find_string_field(wrapped ? parse_top_level_object(data) : pairs, "token").empty()) {
+            return ok_data(wrapped ? data : response.body);
+        }
+        const std::string why = service_message(response.body);
+        return fail("request_failed", why.empty() ? "the token was refused" : why);
+    }
     if (response.status < 200 || response.status >= 300) {
         return fail("request_failed", response.body.empty() ? "the request was refused" : response.body);
     }
