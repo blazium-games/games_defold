@@ -23,6 +23,7 @@ void BlaziumGames_PageOrigin(char* buffer, int capacity);
 int BlaziumGames_HasHost();
 char* BlaziumGames_Call(const char* method, const char* params);
 int BlaziumGames_Start(const char* method, const char* params);
+int BlaziumGames_StartReport(const char* params);
 char* BlaziumGames_Result(int id);
 char* BlaziumGames_Token(const char* url, const char* audience);
 void BlaziumGames_Listen(void (*callback)(const char* name, const char* json));
@@ -44,6 +45,9 @@ public:
     }
     int godot_start(const std::string& method, const std::string& params_json) override {
         return BlaziumGames_Start(method.c_str(), params_json.c_str());
+    }
+    int start_bug_report(const std::string& params_json) override {
+        return BlaziumGames_StartReport(params_json.c_str());
     }
     bool godot_result(int id, blazium::Result& out) override {
         char* text = BlaziumGames_Result(id);
