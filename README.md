@@ -82,7 +82,7 @@ msg.post("/consent_form#form", "open_consent_form", { privacy_policy_url = "http
 - After such a yes, the events of the session go to the service with `sessions_agreed`. While the session runs, a sign of life goes with them once a minute. It names the session and the last `screen`, never the installation, and is not stored on the device. Tests and debug engines send none.
 - A session that already runs when the player says yes ends, and a new one starts.
 - It needs the same input actions as the [bug report form](#bug-report-form), and takes all input while it is open. `texts` and `colors` in the message replace those at the top of `consent_form.gui_script`. A translation must say the same as the English text.
-- In a browser it does not open, because the page's SDK keeps the consent there.
+- In the Blazium Games browser player, the consent window can open when play sessions are available. The browser remembers a yes to version 2 for this game when storage is available.
 
 ### Test mode
 

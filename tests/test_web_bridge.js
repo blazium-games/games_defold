@@ -1,4 +1,5 @@
 // Exercise the Emscripten library with a fake page. No request leaves the test.
+require("./test_play_choice.js");
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const test = require("node:test");

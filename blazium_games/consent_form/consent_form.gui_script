@@ -146,6 +146,12 @@ local function select(self, control)
     end
 end
 
+-- Only the matching built-in wording may open a browser play session.
+local function web(command)
+    local result = json.decode(blazium.service.call_service({ method = "defoldConsent." .. command }))
+    return result.ok and result.data or {}
+end
+
 local function close(self, answered)
     if self.open then
         self.open = false
@@ -155,10 +161,22 @@ local function close(self, answered)
         self.nodes = nil
         msg.post(".", "release_input_focus")
     end
-    msg.post(self.owner, "consent_form_closed", { answered = answered, analytics = api("analytics_state").consent == "granted" })
+    local analytics = self.selected_usage
+    if html5 then
+        web("cancel")
+    else
+        analytics = api("analytics_state").consent == "granted"
+    end
+    msg.post(self.owner, "consent_form_closed", { answered = answered, analytics = analytics })
 end
 
 local function answer(self, yes)
+    if html5 then
+        self.waiting = true
+        self.wait_time = 0
+        web(yes and "acceptV2" or "decline")
+        return
+    end
     api("set_consent", { analytics = yes, consent_text = yes and TEXT_NUMBER or nil })
     close(self, true)
 end
@@ -240,7 +258,11 @@ local function show(self, message)
     if message.from_settings then
         self.buttons[4] = button("cancel")
     end
-    tick(self, api("analytics_state").consent == "granted")
+    if html5 then
+        tick(self, self.selected_usage)
+    else
+        tick(self, api("analytics_state").consent == "granted")
+    end
     msg.post(".", "acquire_input_focus")
     select(self, self.controls.usage)
     layout(self)
@@ -252,10 +274,19 @@ function init(self)
 end
 
 function on_message(self, message_id, message, sender)
-    if message_id == hash("open_consent_form") and not self.open then
+    if message_id == hash("open_consent_form") and not self.open and not self.waiting then
         self.owner = sender
-        -- In a browser the SDK of the page keeps the answer, not this extension.
-        if not html5 and (message.from_settings or must_ask(api("analytics_state"))) then
+        if html5 then
+            self.selected_usage = false
+            -- Do not attest to text supplied by a game or an unknown revision.
+            if TEXT_NUMBER ~= 2 or message.texts then
+                close(self, false)
+                return
+            end
+            self.waiting = message
+            self.wait_time = 0
+            web(message.from_settings and "settingsV2" or "openV2")
+        elseif message.from_settings or must_ask(api("analytics_state")) then
             show(self, message)
         else
             close(self, false)
@@ -264,6 +295,19 @@ function on_message(self, message_id, message, sender)
 end
 
 function update(self, dt)
+    if self.waiting then
+        local result = web("poll")
+        self.wait_time = self.wait_time + dt
+        if result.pending and self.wait_time < 10 then return end
+        local request = self.waiting
+        self.waiting = nil
+        self.selected_usage = result.analytics == true
+        if result.show and not self.open then
+            show(self, request)
+        else
+            close(self, result.answered == true)
+        end
+    end
     if self.open then
         local w, h = window.get_size()
         if w ~= self.width or h ~= self.height then
@@ -274,6 +318,7 @@ end
 
 -- Everything ends here while the window is open, so that the game behind it does not react.
 function on_input(self, action_id, action)
+    if self.waiting then return true end
     if not self.open then
         return false
     end
