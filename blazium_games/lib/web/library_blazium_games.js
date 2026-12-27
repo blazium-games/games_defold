@@ -116,6 +116,41 @@ var LibraryBlaziumGames = {
         return id;
     },
 
+    // A bug report names the running play session only when the player agreed to usage events. The page knows
+    // both. Without its answer the report goes out without the session.
+    BlaziumGames_StartReport__deps: ["$BlaziumGamesCalls"],
+    BlaziumGames_StartReport: function (paramsPtr) {
+        var host = (typeof window !== "undefined") ? window.Blazium : null;
+        if (!host || typeof host.godotCall !== "function") {
+            return 0;
+        }
+        var params = UTF8ToString(paramsPtr);
+        var id = BlaziumGamesCalls.next++;
+        var sent = false;
+        var send = function (json) {
+            if (sent) {
+                return;
+            }
+            sent = true;
+            try {
+                var state = JSON.parse(json).data;
+                if (state.consent === "granted" && state.session_active === true && /^[0-9a-f]{32}$/.test(state.session_id)) {
+                    var report = JSON.parse(params);
+                    report.session_id = state.session_id;
+                    params = JSON.stringify(report);
+                }
+            } catch (err) {
+                // An older page: no session.
+            }
+            host.godotCall("bugs.report", params, function (answer) {
+                BlaziumGamesCalls.done[id] = answer || "{\"ok\":false,\"error\":{\"code\":\"SERVER_ERROR\",\"message\":\"the page gave no answer\",\"retryable\":true}}";
+            });
+        };
+        setTimeout(send, 2000);
+        host.godotCall("analytics.getState", "{}", send);
+        return id;
+    },
+
     BlaziumGames_Result__deps: ["$BlaziumGamesCalls"],
     BlaziumGames_Result: function (id) {
         var text = BlaziumGamesCalls.done[id];

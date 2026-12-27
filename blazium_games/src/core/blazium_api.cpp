@@ -1410,7 +1410,7 @@ Result Client::enqueue_analytics_event(const std::string& event_name,
     }
     if (!is_launch_event(event_name)) {
         add_raw("platform", json_quote(current_platform()));
-        add_raw("sdk_version", json_quote("blazium-defold/1.1.1"));
+        add_raw("sdk_version", json_quote("blazium-defold/1.1.2"));
         if (!language_.empty()) add_raw("language", json_quote(language_));
         if (!app_version_.empty()) add_raw("app_version", json_quote(app_version_));
         if (!engine_version_.empty()) add_raw("engine_version", json_quote(engine_version_));
@@ -3078,6 +3078,7 @@ HttpRequest Client::bug_request(const BugText& bug, const std::string& picture, 
     part("os", bug.os);
     part("arch", bug.arch);
     part("log", bug.log);
+    part("session_id", bug.session);
     if (debug_build_) {
         part("debug_build", "true");
     }
@@ -3397,7 +3398,7 @@ Result Client::report_bug(const CallInput& in, Host* host) {
         if (!picture.empty()) {
             body += ",\"screenshot\":\"data:image/" + type + ";base64," + base64(picture) + "\"";
         }
-        const int id = host->godot_start("bugs.report", body + "}");
+        const int id = host->start_bug_report(body + "}");
         if (id == 0) {
             return fail("NO_HOST", "window.Blazium is not available");
         }
@@ -3430,7 +3431,9 @@ Result Client::report_bug(const CallInput& in, Host* host) {
     std::string type;
     const std::string picture = shot.empty() ? "" : read_picture(shot, (signed_in ? 32 : 2) * 1024 * 1024, type, report->missing);
 
-    const HttpRequest request = bug_request({message, version, os, arch, log, build}, picture, type, report->id, signed_in);
+    // The running play session, so the developer can see its events next to the report.
+    const std::string session = session_active_ && consent_ == ConsentState::Granted && is_hex32(session_id_) ? session_id_ : "";
+    const HttpRequest request = bug_request({message, version, os, arch, log, build, session}, picture, type, report->id, signed_in);
     bug_ = report;
     if (http_) {
         if (!http_(request, [report](const HttpResponse& response) { report->finish(response.status, response.body); })) {

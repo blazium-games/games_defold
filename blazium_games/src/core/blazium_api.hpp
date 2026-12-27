@@ -52,6 +52,8 @@ struct Host {
     // The page answers later. godot_start returns an id, or 0 when it cannot start the call.
     // godot_result returns false until the answer to that id is there, and gives it out once.
     virtual int godot_start(const std::string&, const std::string&) { return 0; }
+    // Like godot_start for a bug report. The page keeps the play session and the player's choice, so it adds the session.
+    virtual int start_bug_report(const std::string& params_json) { return godot_start("bugs.report", params_json); }
     virtual bool godot_result(int, Result&) { return false; }
 };
 
@@ -180,6 +182,7 @@ struct BugText {
     std::string arch;
     std::string log;
     std::string build;
+    std::string session; // only after a yes to usage events, and never in a saved report
 };
 
 // A report that waits for a connection.
