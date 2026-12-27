@@ -1,7 +1,7 @@
-"""Run the bug report form in a real engine on a Linux screen: Xvfb, xdotool and ImageMagick.
+"""Run the bug report form and the consent window in a real engine on a Linux screen: Xvfb, xdotool and ImageMagick.
 
 A server on this computer takes the reports. api.blazium.online must point to 127.0.0.1 (/etc/hosts), so
-nothing reaches the service. Port 443 must be free and allowed. Pictures of the form go to dist/form.
+nothing reaches the service. Port 443 must be free and allowed. Pictures of both go to dist/form.
 """
 
 import argparse
@@ -9,6 +9,7 @@ import configparser
 from email.parser import BytesParser
 from email.policy import HTTP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import shutil
@@ -24,6 +25,7 @@ from package import ROOT
 
 PICTURES = ROOT / "dist/form"
 reports = []
+events = []
 
 
 class Service(BaseHTTPRequestHandler):
@@ -31,11 +33,17 @@ class Service(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/api/v1/public/events":
+            events.append(json.loads(body))
+            self.reply(202, b'{"ok":true,"rejected":[]}')
+            return
         form = BytesParser(policy=HTTP).parsebytes(b"Content-Type: " + self.headers["Content-Type"].encode() + b"\r\n\r\n" + body)
         parts = {part.get_param("name", header="content-disposition"): part.get_payload(decode=True) for part in form.iter_parts()}
         reports.append((self.path, dict(self.headers), parts))
-        answer = b'{"data":{"bug_uid":"bug_42","status":"open"}}'
-        self.send_response(201)
+        self.reply(201, b'{"data":{"bug_uid":"bug_42","status":"open"}}')
+
+    def reply(self, status, answer):
+        self.send_response(status)
         self.send_header("Content-Length", str(len(answer)))
         self.end_headers()
         self.wfile.write(answer)
@@ -45,13 +53,13 @@ class Service(BaseHTTPRequestHandler):
 
 
 class Game:
-    def __init__(self, project, home, size):
+    def __init__(self, project, home, size, *config):
         engine = project / "build/x86_64-linux/dmengine"
         engine.chmod(0o755)
         self.log = home / f"log-{time.time_ns()}.txt"
         self.output = self.log.open("wb")
         self.process = subprocess.Popen(
-            [str(engine), f"--config=display.width={size[0]}", f"--config=display.height={size[1]}", "build/default/game.projectc"],
+            [str(engine), f"--config=display.width={size[0]}", f"--config=display.height={size[1]}", *config, "build/default/game.projectc"],
             cwd=project, stdout=self.output, stderr=subprocess.STDOUT, env={**os.environ, "BLAZIUM_STORAGE_DIR": str(home)},
         )
 
@@ -80,6 +88,39 @@ def do(*args):
 
 def picture(name):
     subprocess.run(["import", "-window", "root", str(PICTURES / f"{name}.png")], check=True)
+
+
+def consent_window(project, home, name, size):
+    """Never asked, then a yes, then the same game again, then a no from the settings."""
+    game = Game(project, home, size, "--config=test.consent=1")
+    game.wait("TEST asked")
+    text = game.log.read_text(errors="replace")
+    assert "TEST before unknown text 0 agreed false" in text and "TEST consent answered" not in text, text
+    picture(f"{name}-6-consent")
+    do("key", "Escape")  # does not count as an answer
+    do("key", "Return")
+    picture(f"{name}-7-consent-ticked")
+    assert not events, events
+    do("key", "Tab", "Tab", "Tab", "Return")
+    game.wait("TEST consent answered true analytics true granted text 2 agreed true")
+    end = time.time() + 20
+    while not events and time.time() < end:
+        time.sleep(0.2)
+    text = game.log.read_text(errors="replace")
+    game.stop()
+    assert "the game got" not in text and "ERROR:SCRIPT" not in text and "ERROR:GUI" not in text, text
+    assert events[0].get("sessions_agreed") is True and events[0]["events"][0]["event"] == "session_start", events
+
+    game = Game(project, home, size, "--config=test.consent=1")
+    game.wait("TEST consent answered false analytics true granted text 2 agreed true")
+    game.stop()
+
+    game = Game(project, home, size, "--config=test.consent=settings")
+    game.wait("TEST asked")
+    picture(f"{name}-8-consent-settings")
+    do("key", "Tab", "Tab", "Return")
+    game.wait("TEST consent answered true analytics false denied text 0 agreed false")
+    game.stop()
 
 
 def main():
@@ -176,8 +217,12 @@ def main():
                     game.wait("TEST answer sent bug_42")
                     picture(f"{name}-5-sent")
                     game.stop()
-                    server.shutdown()
                     assert len(reports) == 2 and set(reports[1][2]) == {"message", "client_version", "os", "debug_build"}, reports[1:]
+                    consent_home = Path(tmp) / f"{name}-consent"
+                    consent_home.mkdir()
+                    consent_window(project, consent_home, name, size)
+                    events.clear()
+                    server.shutdown()
                     print(name, "ok")
             finally:
                 screen.terminate()

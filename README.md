@@ -5,7 +5,7 @@ Add Blazium Games to a project in the [official Defold editor](https://defold.co
 ## Install
 
 1. Open **game.project** and find **Project → Dependencies**.
-2. Add the [latest release ZIP](https://github.com/blazium-games/games_defold/releases/latest/download/blazium-games.zip). To pin a release, use the link to `blazium-games.zip` under that [release](https://github.com/blazium-games/games_defold/releases). Until the first release, use the [main branch archive](https://github.com/blazium-games/games_defold/archive/refs/heads/main.zip) after the extension has landed.
+2. Add the [latest release ZIP](https://github.com/blazium-games/games_defold/releases/latest/download/blazium-games.zip). To pin a release, use the link to `blazium-games.zip` under that [release](https://github.com/blazium-games/games_defold/releases).
 3. Save, choose **Project → Fetch Libraries**, then **Project → Build**. The first build may take a little longer.
 
 The dependency entry for a project with no other libraries is shown below. When editing by hand, use the next free number and keep the existing `[project]` section.
@@ -28,6 +28,8 @@ Projects moving from an engine with Blazium built in should switch to the offici
 
 The extension uses the public Defold SDK. CI tests Defold 1.14.2. Analytics and guest bug reports use game and build identifiers. Desktop launcher features use the optional `blazium_api64.dll` or `libblazium_api.so` when available. On HTML5, the Blazium play page provides `window.Blazium` and the token endpoint. Scoped tokens stay on the current HTTPS game page under `play.blazium.online` or the current Discord activity proxy. A standalone browser page cannot supply player account features without that host.
 
+When `blazium.games.request_scoped_token` succeeds, the token is `result.data.token` on every platform. In version 1.0.0 it was `result.data.data.token` on desktop and phones, and that still works.
+
 ## Analytics, persistent queue and Lua tables
 
 All `blazium.games` calls accept native Lua tables (and keep raw JSON strings working for backward compatibility).
@@ -39,7 +41,7 @@ blazium.games.configure_analytics({
     app_version = "1.0.0",
 })
 
--- Use the player's actual choice from your consent screen.
+-- Use the player's actual choice. The ready consent window below asks and keeps it for you.
 blazium.games.set_consent(player_accepted_analytics == true)
 blazium.games.start_session()
 blazium.games.level_start({ level = "1-1", world = "forest" })
@@ -53,6 +55,25 @@ blazium.games.flush()
 - After `set_consent(true)`, a random 32-character hex `install_id` is saved in `analytics_state.json` and reused across restarts so multiple launches of the game count as one player. Calling `set_consent(false)` or `delete_my_data()` empties the queue and deletes the saved `install_id`.
 - On desktop and phones the queue is sent once a minute, when it holds 50 events, and when the game calls `flush`. `flush` returns at once: `sending` is the number of events on their way, and they stay in the queue until the service has answered.
 - When the service answers that reports are off for the project (403, code 4033), the queue is emptied and nothing more is stored or sent until the next start of the game. Event calls then return `queued = false` with `reason = "reporting_off"`.
+
+- When the game closes normally, the extension ends the running session. If the game was killed, its next start sends that end with `ending = "recovered"`. A phone may end a game in the background without telling it: call `end_session` when the game goes there and `start_session` when it comes back.
+
+### Consent window
+
+A ready window for desktop and phones, with the same words as in Blazium Engine. Add `/blazium_games/consent_form/consent_form.go` to the collection that is always loaded, and open it with a message:
+
+```lua
+blazium.games.start_session()   -- nothing is stored or sent before a yes
+msg.post("/consent_form#form", "open_consent_form", { privacy_policy_url = "https://example.com/privacy" })
+```
+
+- It opens only when it has to ask: the player never answered, or said yes to words that named less. Add `from_settings = true` for your settings menu. Then it always opens, and it can be closed without an answer.
+- Nothing is ticked before the player does it. It posts `consent_form_closed` (`answered`, `analytics`) to the script that opened it, also when it did not have to ask.
+- **Only a yes in this window makes a record of each play session.** A plain `set_consent(true)` does not, because it does not say which words the player read. The window sends `consent_text = 2` with the answer. Do not send that number from a window with other words.
+- After such a yes, the events of the session go to the service with `sessions_agreed`. While the session runs, a sign of life goes with them once a minute. It names the session and the last `screen`, never the installation, and is not stored on the device. Tests and debug engines send none.
+- A session that already runs when the player says yes ends, and a new one starts.
+- It needs the same input actions as the [bug report form](#bug-report-form), and takes all input while it is open. `texts` and `colors` in the message replace those at the top of `consent_form.gui_script`. A translation must say the same as the English text.
+- In a browser it does not open, because the page's SDK keeps the consent there.
 
 ### Test mode
 
@@ -144,4 +165,4 @@ The package script uses tracked files. It includes the example for people openin
 
 CI builds the ZIP once, checks its SHA-256 digest and uses that same artifact for Linux, Windows, macOS, iOS, Android and both WebAssembly targets. Only the Linux test launches the game. The mobile builds check compilation and linking without signing or store submission.
 
-To release, update `project.version` in `game.project` and land the change on `main`. Push a matching version tag such as `v1.0.0` on that commit. Once all checks pass, the release job publishes the tested ZIP and checksum to GitHub Releases.
+To release, update `project.version` in `game.project` and land the change on `main`. Push a matching version tag such as `v1.1.0` on that commit. Once all checks pass, the release job publishes the tested ZIP and checksum to GitHub Releases.

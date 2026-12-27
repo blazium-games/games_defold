@@ -164,6 +164,7 @@ struct QueuedEvent {
     std::string event_name;
     int64_t queued_at_sec = 0;
     int priority = 1;
+    bool agreed = false; // the player agreed to a record of this play session
     std::string payload_json;
 };
 
@@ -204,6 +205,8 @@ public:
     // A debug engine is what the Defold editor runs. Its events are tests, unless configure_analytics says otherwise.
     void set_debug_engine(bool debug);
     void update(int64_t now_ms = 0);
+    // The game closes normally. Ends the running session, so that the next start does not take it for a killed run.
+    void close(int64_t now_ms = 0);
     // The engine can read its own picture. It calls take_picture after a frame when picture_wanted is true.
     void set_can_take_picture(bool can) { can_take_picture_ = can; }
     bool picture_wanted() const { return picture_state_ == "waiting"; }
@@ -236,6 +239,7 @@ private:
     void save_queue_to_disk() const;
     void prune_and_cap_queue(int64_t now_sec);
     std::string resolved_storage_dir() const;
+    void new_session_id();
     std::string ensure_session_id();
     bool consent_allows_tracking() const;
     bool can_use_install_id() const;
@@ -246,7 +250,15 @@ private:
                                    const std::string& override_session_id = "",
                                    int64_t override_client_time = 0);
     Result flush_analytics_queue(int64_t now_ms, bool force);
-    HttpRequest next_batch(int64_t now_sec, std::vector<std::pair<std::string, std::string>>& events) const;
+    HttpRequest next_batch(int64_t now_sec, std::vector<std::pair<std::string, std::string>>& events, bool alive = false) const;
+    bool play_sessions_agreed() const;
+    bool alive_due(int64_t now_ms) const;
+    void send_batch(int64_t now_ms, bool alive);
+    Result begin_session(int64_t now_sec);
+    Result finish_session(int64_t seconds, int64_t now_sec);
+    int64_t session_seconds(int64_t now_sec) const;
+    void forget_session();
+    void close_killed_run(int64_t now_sec);
     Result settle_batch(const std::vector<std::pair<std::string, std::string>>& events, const HttpResponse& resp, int64_t now_ms,
                         size_t& sent, size_t& rejected);
     void log_test_answer(const std::vector<std::pair<std::string, std::string>>& events, const HttpResponse& resp) const;
@@ -304,6 +316,20 @@ private:
     std::string session_id_;
     bool session_active_ = false;
     int64_t session_started_sec_ = 0;
+    int consent_text_ = 0;         // number of the text that the player said yes to, 0 when it is not known
+    bool session_agreed_ = false;  // this session began after a yes to the text about play sessions
+    bool session_stored_ = false;  // its start was stored, so its end belongs to it
+    bool session_ended_ = false;   // the next session gets a new id
+    bool closing_ = false;
+    int64_t next_alive_ms_ = 0;
+    int64_t session_seen_sec_ = 0; // when the state file last said that the session runs
+    struct SavedSession {
+        std::string id;
+        std::string build_id;
+        int64_t started_sec = 0;
+        int64_t seen_sec = 0;
+        bool agreed = false;
+    } killed_run_;                 // a session that the last run of the game did not end
     int64_t total_playtime_seconds_ = 0;
     int64_t session_count_ = 0;
     std::map<std::string, int64_t> level_attempts_;

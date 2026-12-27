@@ -3,6 +3,10 @@ instances {
   id: "form"
   prototype: "/blazium_games/bug_form/bug_form.go"
 }
+instances {
+  id: "consent"
+  prototype: "/blazium_games/consent_form/consent_form.go"
+}
 embedded_instances {
   id: "game"
   data: "components { id: \"script\" component: \"/form/main.script\" }"
