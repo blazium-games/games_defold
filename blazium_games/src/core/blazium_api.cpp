@@ -1410,7 +1410,7 @@ Result Client::enqueue_analytics_event(const std::string& event_name,
     }
     if (!is_launch_event(event_name)) {
         add_raw("platform", json_quote(current_platform()));
-        add_raw("sdk_version", json_quote("blazium-defold/1.1.2"));
+        add_raw("sdk_version", json_quote("blazium-defold/1.1.3"));
         if (!language_.empty()) add_raw("language", json_quote(language_));
         if (!app_version_.empty()) add_raw("app_version", json_quote(app_version_));
         if (!engine_version_.empty()) add_raw("engine_version", json_quote(engine_version_));
