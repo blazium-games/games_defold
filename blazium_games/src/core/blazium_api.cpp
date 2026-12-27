@@ -8,6 +8,7 @@
 // https://www.defold.com/license
 
 #include "blazium_api.hpp"
+#include "blazium_jpeg.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -55,6 +56,12 @@ constexpr Spec kSpecs[] = {
     {"games", "sign_in_with_steam_ticket", WebPolicy::Unsupported, ""},
     {"games", "report_bug", WebPolicy::Call, "bugs.report"},
     {"games", "bug_report_result", WebPolicy::Local, ""},
+    {"games", "save_bug_report", WebPolicy::Local, ""},
+    {"games", "saved_bug_reports", WebPolicy::Local, ""},
+    {"games", "clear_saved_bug_reports", WebPolicy::Local, ""},
+    {"games", "take_bug_picture", WebPolicy::Local, ""},
+    {"games", "bug_picture", WebPolicy::Local, ""},
+    {"games", "drop_bug_picture", WebPolicy::Local, ""},
     {"games", "bug_notices", WebPolicy::Call, "bugs.notices"},
     {"games", "ack_bug_notices", WebPolicy::Call, "bugs.ack"},
     {"games", "ownership", WebPolicy::Call, "player.ownership"},
@@ -187,7 +194,8 @@ const char* kRequired[] = {
     "games.adopt_bridge_session", "games.start_login", "games.cancel_login", "games.session_expiry",
     "games.is_signed_in", "games.refresh_session", "games.restore_session_from", "games.restore_session",
     "games.logout", "games.request_chat_token", "games.merge_status", "games.sign_in_with_steam_ticket",
-    "games.report_bug", "games.bug_report_result", "games.bug_notices", "games.ack_bug_notices", "games.ownership", "games.progress",
+    "games.report_bug", "games.bug_report_result", "games.save_bug_report", "games.saved_bug_reports",
+    "games.clear_saved_bug_reports", "games.take_bug_picture", "games.bug_picture", "games.drop_bug_picture", "games.bug_notices", "games.ack_bug_notices", "games.ownership", "games.progress",
     "games.set_presence", "games.patch_notices", "games.ack_patch_notices", "games.transfer_item",
     "games.socket_item", "games.unsocket_item", "games.set_item_stats", "games.use_item",
     "games.unlock_achievement", "games.set_stat", "games.record_event", "games.queue_event",
@@ -1520,6 +1528,9 @@ void Client::take_batch_answer(int64_t now_ms) {
 
 // Called for each frame of a desktop or phone game. Sends waiting events once a minute, and at once in test mode.
 void Client::update(int64_t now_ms) {
+    if (http_) {
+        send_saved_bugs(current_unix_ms(now_ms));
+    }
     if (!analytics_loaded_ || !http_) {
         return;
     }
@@ -2461,6 +2472,99 @@ Result page_answer(const std::string& text) {
     return fail(code.empty() ? "NO_HOST" : code, message, retryable);
 }
 
+namespace {
+
+// FIPS 180-4. Only to mark who wrote a saved report without naming the account.
+std::string sha256_hex(const std::string& text) {
+    uint32_t h[8];
+    uint32_t k[64];
+    int primes = 0;
+    for (int n = 2; primes < 64; ++n) {
+        bool prime = true;
+        for (int d = 2; d * d <= n; ++d) {
+            prime = prime && n % d != 0;
+        }
+        if (prime) {
+            auto bits = [](double root) { return static_cast<uint32_t>((root - std::floor(root)) * 4294967296.0); };
+            if (primes < 8) {
+                h[primes] = bits(std::sqrt(static_cast<double>(n)));
+            }
+            k[primes++] = bits(std::cbrt(static_cast<double>(n)));
+        }
+    }
+    std::string data = text;
+    data.push_back(static_cast<char>(0x80));
+    data.resize((data.size() + 8 + 63) / 64 * 64, '\0');
+    for (int i = 0; i < 8; ++i) {
+        data[data.size() - 1 - i] = static_cast<char>(static_cast<uint64_t>(text.size()) * 8 >> (8 * i));
+    }
+    auto turn = [](uint32_t v, int n) { return v >> n | v << (32 - n); };
+    for (size_t at = 0; at < data.size(); at += 64) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = 0;
+            for (int b = 0; b < 4; ++b) {
+                w[i] = w[i] << 8 | static_cast<unsigned char>(data[at + i * 4 + b]);
+            }
+        }
+        for (int i = 16; i < 64; ++i) {
+            w[i] = w[i - 16] + (turn(w[i - 15], 7) ^ turn(w[i - 15], 18) ^ w[i - 15] >> 3) + w[i - 7] +
+                   (turn(w[i - 2], 17) ^ turn(w[i - 2], 19) ^ w[i - 2] >> 10);
+        }
+        uint32_t v[8];
+        std::copy(h, h + 8, v);
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t a = v[7] + (turn(v[4], 6) ^ turn(v[4], 11) ^ turn(v[4], 25)) + ((v[4] & v[5]) ^ (~v[4] & v[6])) + k[i] + w[i];
+            const uint32_t b = (turn(v[0], 2) ^ turn(v[0], 13) ^ turn(v[0], 22)) + ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]));
+            for (int j = 7; j > 0; --j) {
+                v[j] = v[j - 1];
+            }
+            v[4] += a;
+            v[0] = a + b;
+        }
+        for (int i = 0; i < 8; ++i) {
+            h[i] += v[i];
+        }
+    }
+    std::string out;
+    for (uint32_t word : h) {
+        for (int i = 28; i >= 0; i -= 4) {
+            out.push_back("0123456789abcdef"[word >> i & 15]);
+        }
+    }
+    return out;
+}
+
+// Who a session token is for, as the token itself says. The service decides whether it is valid.
+std::string token_user(const std::string& jwt) {
+    const size_t first = jwt.find('.');
+    const size_t second = first == std::string::npos ? first : jwt.find('.', first + 1);
+    if (second == std::string::npos) {
+        return "";
+    }
+    std::string payload;
+    uint32_t bits = 0;
+    int count = 0;
+    for (size_t i = first + 1; i < second; ++i) {
+        const char c = jwt[i];
+        const int value = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '-' ? 62 : c == '_' ? 63 : -1;
+        if (value < 0) {
+            return "";
+        }
+        bits = bits << 6 | static_cast<uint32_t>(value);
+        count += 6;
+        if (count >= 8) {
+            count -= 8;
+            payload.push_back(static_cast<char>(bits >> count & 0xff));
+        }
+    }
+    const auto pairs = parse_top_level_object(payload);
+    const std::string user = find_string_field(pairs, "user_uid");
+    return user.empty() ? find_string_field(pairs, "uid") : user;
+}
+
+} // namespace
+
 struct BugReport {
     std::mutex lock;
     std::string id;
@@ -2523,6 +2627,8 @@ namespace {
 
 constexpr size_t kMaxBugMessage = 4000;
 constexpr size_t kMaxBugLog = 512 * 1024;
+constexpr int kSavedBugs = 5;
+constexpr int64_t kSavedBugMaxAge = 7 * 24 * 3600;
 
 size_t count_characters(const std::string& text) {
     size_t count = 0;
@@ -2620,6 +2726,287 @@ void Client::set_debug_engine(bool debug) {
     editor_test_ = debug;
 }
 
+HttpRequest Client::bug_request(const BugText& bug, const std::string& picture, const std::string& type, const std::string& id, bool signed_in) const {
+    const std::string boundary = "blazium-" + new_random_hex32();
+    HttpRequest request;
+    request.method = "POST";
+    auto part = [&](const char* name, const std::string& value) {
+        if (!value.empty()) {
+            request.body += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value + "\r\n";
+        }
+    };
+    part("message", bug.message);
+    part("client_version", bug.version);
+    part("os", bug.os);
+    part("arch", bug.arch);
+    part("log", bug.log);
+    if (debug_build_) {
+        part("debug_build", "true");
+    }
+    if (!picture.empty()) {
+        request.body += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"screenshot\"; filename=\"screenshot." + type +
+                        "\"\r\nContent-Type: image/" + type + "\r\n\r\n" + picture + "\r\n";
+    }
+    request.body += "--" + boundary + "--\r\n";
+    request.headers["Content-Type"] = "multipart/form-data; boundary=" + boundary;
+    request.headers["Accept"] = "application/json";
+    request.headers["X-App-Id"] = game_uid();
+    if (!bug.build.empty()) {
+        request.headers["X-Build-Id"] = bug.build;
+    }
+    request.idempotency_key = id;
+    const std::string api = "https://api.blazium.online/api/v1";
+    if (signed_in) {
+        request.url = api + "/games/" + game_uid() + "/bugs";
+        request.authorization = "Bearer " + connect_jwt_;
+    } else {
+        request.url = api + "/public/bugs";
+    }
+    return request;
+}
+
+// ---- reports written without a connection ----------------------------------------------------------
+
+// One file for each waiting report: a line of JSON, then the picture. It names no account.
+std::string Client::saved_bug_file(int slot) const {
+    std::string name;
+    for (unsigned char c : game_uid()) {
+        name.push_back(std::isalnum(c) || c == '-' || c == '_' ? static_cast<char>(c) : '_');
+    }
+    const std::string dir = resolved_storage_dir();
+    return name.empty() || dir.empty() ? "" : (std::filesystem::u8path(dir) / ("bug-" + name + "-" + std::to_string(slot))).u8string();
+}
+
+// A report that is too old or cannot be read is deleted.
+bool Client::read_saved_bug(const std::string& path, int64_t now_sec, SavedBug& out) const {
+    std::string raw;
+    {
+        std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
+        if (path.empty() || !file) {
+            return false;
+        }
+        raw.assign((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    }
+    const size_t line = raw.find('\n');
+    if (line != std::string::npos) {
+        const auto pairs = parse_top_level_object(raw.substr(0, line));
+        out.id = find_string_field(pairs, "id");
+        out.owner = find_string_field(pairs, "owner");
+        out.type = find_string_field(pairs, "picture");
+        out.text = {find_string_field(pairs, "message"), find_string_field(pairs, "client_version"), find_string_field(pairs, "os"),
+                    find_string_field(pairs, "arch"), find_string_field(pairs, "log"), find_string_field(pairs, "build_id")};
+        out.picture = raw.substr(line + 1);
+        const int64_t age = now_sec - std::strtoll(find_string_field(pairs, "created").c_str(), nullptr, 10);
+        if (valid_send_key(out.id) && !out.text.message.empty() && age <= kSavedBugMaxAge && age >= -kSavedBugMaxAge) {
+            return true;
+        }
+    }
+    std::error_code error;
+    std::filesystem::remove(std::filesystem::u8path(path), error);
+    return false;
+}
+
+// Who wrote a saved report. Empty for a guest.
+std::string Client::bug_owner() const {
+    const std::string user = token_user(connect_jwt_);
+    return user.empty() ? "" : sha256_hex("bug:v1:" + game_uid() + ":" + user);
+}
+
+Result Client::save_bug_report(const CallInput& in) {
+    if (in.web || native_ready_) {
+        return fail("NOT_SUPPORTED", "only a game that sends its own reports keeps them for later");
+    }
+    const auto args = parse_top_level_object(in.args_json);
+    const std::string message = trim(find_string_field(args, "message"));
+    if (message.empty() || count_characters(message) > kMaxBugMessage) {
+        return fail("BAD_REQUEST", "message is required (up to 4000 characters)");
+    }
+    auto value = [&](const char* name, const std::string& otherwise) {
+        const std::string text = find_string_field(args, name);
+        return text.empty() ? otherwise : text;
+    };
+    const std::string build = value("build_id", build_id_);
+    const std::string owner = bug_owner();
+    if (!connect_jwt_.empty() && owner.empty()) {
+        return fail("NOT_SAVED", "the account of the player is not known"); // never send it as a guest's
+    }
+    if (game_uid().empty() || (owner.empty() && build.empty())) {
+        return fail("BAD_REQUEST", "call configure_analytics with app_id and build_id, or sign in, before save_bug_report");
+    }
+    const std::string given = value("report_id", "");
+    const std::string id = valid_send_key(given) ? given : new_random_hex32();
+    std::string type;
+    std::string missing;
+    const std::string shot = value("screenshot_path", "");
+    const std::string picture = shot.empty() ? "" : read_picture(shot, 2 * 1024 * 1024, type, missing);
+    const int64_t now_sec = current_unix_ms(in.now_ms) / 1000;
+
+    std::string path;
+    int waiting = 0;
+    for (int slot = 0; slot < kSavedBugs; ++slot) {
+        const std::string file = saved_bug_file(slot);
+        SavedBug bug;
+        if (!read_saved_bug(file, now_sec, bug)) {
+            path = path.empty() ? file : path;
+            continue;
+        }
+        if (bug.id == id) {
+            path = file; // saved before: this copy takes its place
+            --waiting;
+        }
+        ++waiting;
+    }
+    if (waiting >= kSavedBugs) {
+        return fail("TOO_MANY_SAVED", "five reports wait already. Connect to send them");
+    }
+    const std::string text = "{\"id\":" + json_quote(id) + ",\"created\":\"" + std::to_string(now_sec) + "\",\"owner\":" + json_quote(owner) +
+                             ",\"picture\":" + json_quote(type) + ",\"message\":" + json_quote(message) +
+                             ",\"client_version\":" + json_quote(value("client_version", app_version_)) +
+                             ",\"os\":" + json_quote(value("os", current_platform())) + ",\"arch\":" + json_quote(value("arch", "")) +
+                             ",\"build_id\":" + json_quote(build) + ",\"log\":" + json_quote(log_end(value("log", ""))) + "}\n";
+    std::error_code error;
+    std::filesystem::create_directories(std::filesystem::u8path(resolved_storage_dir()), error);
+    const std::filesystem::path part = std::filesystem::u8path(path + ".tmp");
+    bool written = false;
+    if (!path.empty()) {
+        std::ofstream file(part, std::ios::binary | std::ios::trunc);
+        file << text << picture;
+        file.flush();
+        written = file.good();
+    }
+    if (written) {
+        std::filesystem::permissions(part, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, error);
+        std::filesystem::rename(part, std::filesystem::u8path(path), error);
+        written = !error;
+    }
+    if (!written) {
+        std::filesystem::remove(part, error);
+        return fail("NOT_SAVED", "the report could not be written");
+    }
+    return ok_data("{\"saved\":true,\"waiting\":" + std::to_string(waiting + 1) + ",\"report_id\":" + json_quote(id) +
+                   ",\"screenshot_missing\":" + json_quote(missing) + "}");
+}
+
+Result Client::saved_bug_reports(const CallInput& in, bool clear) {
+    int waiting = 0;
+    for (int slot = 0; slot < kSavedBugs && !in.web; ++slot) {
+        const std::string path = saved_bug_file(slot);
+        SavedBug bug;
+        if (clear && !path.empty()) {
+            std::error_code error;
+            std::filesystem::remove(std::filesystem::u8path(path), error);
+        } else if (read_saved_bug(path, current_unix_ms(in.now_ms) / 1000, bug)) {
+            ++waiting;
+        }
+    }
+    return ok_data("{\"waiting\":" + std::to_string(waiting) + "}");
+}
+
+// Sends what waits, one after the other: the reports of the player who is signed in, and those of guests.
+// It looks at the start, after a sign-in and after a report that arrived.
+void Client::send_saved_bugs(int64_t now_ms) {
+    if (resending_) {
+        std::unique_lock<std::mutex> hold(resending_->lock);
+        if (resending_->state == "sending") {
+            return;
+        }
+        const std::string code = resending_->code;
+        const bool sent = resending_->state == "sent";
+        hold.unlock();
+        const std::string path = saved_bug_file(resend_slot_);
+        SavedBug bug;
+        // Without a connection, all wait. After 401, 429 and 5xx this one waits. Any other answer is final.
+        if (code == "NETWORK") {
+            resend_slot_ = kSavedBugs;
+        } else if ((sent || (!resending_->retryable && code != "http_401")) && read_saved_bug(path, now_ms / 1000, bug) && bug.id == resending_->id) {
+            std::error_code error;
+            std::filesystem::remove(std::filesystem::u8path(path), error);
+        }
+        resending_.reset();
+        ++resend_slot_;
+    }
+    const std::string who = game_uid() + "\n" + connect_jwt_;
+    if (who != resend_who_) {
+        resend_who_ = who;
+        resend_slot_ = 0;
+    }
+    if (native_ready_ || game_uid().empty()) {
+        return;
+    }
+    for (; resend_slot_ < kSavedBugs; ++resend_slot_) {
+        SavedBug bug;
+        if (!read_saved_bug(saved_bug_file(resend_slot_), now_ms / 1000, bug) || (!bug.owner.empty() && bug.owner != bug_owner())) {
+            continue; // it waits for the player who wrote it
+        }
+        auto report = std::make_shared<BugReport>();
+        report->id = bug.id;
+        resending_ = report;
+        if (!http_(bug_request(bug.text, bug.picture, bug.type, bug.id, !bug.owner.empty()),
+                   [report](const HttpResponse& response) { report->finish(response.status, response.body); })) {
+            report->finish(0, "");
+        }
+        return;
+    }
+}
+
+// ---- the picture for a report ----------------------------------------------------------------------
+
+Result Client::bug_picture_call(const CallInput& in) {
+    if (in.name == "take_bug_picture") {
+        drop_picture();
+        picture_state_ = can_take_picture_ ? "waiting" : "unavailable";
+    } else if (in.name == "drop_bug_picture") {
+        drop_picture();
+        picture_state_ = "none";
+    }
+    return ok_data("{\"state\":" + json_quote(picture_state_) + ",\"path\":" + json_quote(picture_path_) +
+                   ",\"width\":" + std::to_string(picture_width_) + ",\"height\":" + std::to_string(picture_height_) + "}");
+}
+
+void Client::drop_picture() {
+    if (!picture_path_.empty()) {
+        std::error_code error;
+        std::filesystem::remove(std::filesystem::u8path(picture_path_), error);
+    }
+    picture_path_.clear();
+    picture_width_ = picture_height_ = 0;
+}
+
+void Client::take_picture(const uint8_t* bgra, int width, int height) {
+    if (!picture_wanted()) {
+        return;
+    }
+    picture_state_ = "unavailable";
+    int small_width = 0;
+    int small_height = 0;
+    const std::vector<uint8_t> rgb = shrink_picture(bgra, width, height, 1600, small_width, small_height);
+    std::string jpeg;
+    for (int quality = 80; quality >= 40; quality -= 20) {
+        jpeg = encode_jpeg(rgb, small_width, small_height, quality);
+        if (jpeg.size() <= 2 * 1024 * 1024) {
+            break;
+        }
+    }
+    if (jpeg.empty()) {
+        return;
+    }
+    std::error_code error;
+    const std::filesystem::path dir = std::filesystem::u8path(resolved_storage_dir());
+    std::filesystem::create_directories(dir, error);
+    const std::filesystem::path path = dir / ("bug-picture-" + new_random_hex32() + ".jpg");
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    file << jpeg;
+    file.close();
+    if (!file) {
+        std::filesystem::remove(path, error);
+        return;
+    }
+    picture_path_ = path.u8string();
+    picture_width_ = small_width;
+    picture_height_ = small_height;
+    picture_state_ = "ready";
+}
+
 // Sends one report: through the page in the browser, through the launcher when the library is ready,
 // and otherwise to the service. The service takes it from a signed-in player, or from anybody with the
 // game's app id and build id.
@@ -2705,41 +3092,7 @@ Result Client::report_bug(const CallInput& in, Host* host) {
     std::string type;
     const std::string picture = shot.empty() ? "" : read_picture(shot, (signed_in ? 32 : 2) * 1024 * 1024, type, report->missing);
 
-    const std::string boundary = "blazium-" + new_random_hex32();
-    HttpRequest request;
-    request.method = "POST";
-    auto part = [&](const char* name, const std::string& value) {
-        if (!value.empty()) {
-            request.body += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value + "\r\n";
-        }
-    };
-    part("message", message);
-    part("client_version", version);
-    part("os", os);
-    part("arch", arch);
-    part("log", log);
-    if (debug_build_) {
-        part("debug_build", "true");
-    }
-    if (!picture.empty()) {
-        request.body += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"screenshot\"; filename=\"screenshot." + type +
-                        "\"\r\nContent-Type: image/" + type + "\r\n\r\n" + picture + "\r\n";
-    }
-    request.body += "--" + boundary + "--\r\n";
-    request.headers["Content-Type"] = "multipart/form-data; boundary=" + boundary;
-    request.headers["Accept"] = "application/json";
-    request.headers["X-App-Id"] = game_uid();
-    if (!build.empty()) {
-        request.headers["X-Build-Id"] = build;
-    }
-    request.idempotency_key = report->id;
-    const std::string api = "https://api.blazium.online/api/v1";
-    if (signed_in) {
-        request.url = api + "/games/" + game_uid() + "/bugs";
-        request.authorization = "Bearer " + connect_jwt_;
-    } else {
-        request.url = api + "/public/bugs";
-    }
+    const HttpRequest request = bug_request({message, version, os, arch, log, build}, picture, type, report->id, signed_in);
     bug_ = report;
     if (http_) {
         if (!http_(request, [report](const HttpResponse& response) { report->finish(response.status, response.body); })) {
@@ -2761,6 +3114,13 @@ Result Client::bug_report_result(Host* host) {
         bug_call_ = 0;
         bug_->finish(page);
     }
+    {
+        std::lock_guard<std::mutex> hold(bug_->lock);
+        if (bug_->state == "sent" && bug_->id != resend_after_) {
+            resend_after_ = bug_->id;
+            resend_slot_ = 0; // there is a connection again
+        }
+    }
     return ok_data(bug_->json());
 }
 
@@ -2777,6 +3137,15 @@ Result Client::call(const CallInput& in, Host* host) {
     }
     if (in.table == "games" && in.name == "bug_report_result") {
         return bug_report_result(host);
+    }
+    if (in.table == "games" && in.name == "save_bug_report") {
+        return save_bug_report(in);
+    }
+    if (in.table == "games" && (in.name == "saved_bug_reports" || in.name == "clear_saved_bug_reports")) {
+        return saved_bug_reports(in, in.name == "clear_saved_bug_reports");
+    }
+    if (in.table == "games" && (in.name == "take_bug_picture" || in.name == "bug_picture" || in.name == "drop_bug_picture")) {
+        return bug_picture_call(in);
     }
     if (in.table == "service" && in.name == "call_service") {
         const std::string method = field(in.args_json, "method");

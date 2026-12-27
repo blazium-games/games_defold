@@ -172,6 +172,24 @@ struct EventBatch;
 // The last bug report. A network thread may finish it, so it has its own lock.
 struct BugReport;
 
+struct BugText {
+    std::string message;
+    std::string version;
+    std::string os;
+    std::string arch;
+    std::string log;
+    std::string build;
+};
+
+// A report that waits for a connection.
+struct SavedBug {
+    std::string id;
+    std::string owner; // "" for a guest
+    std::string type;  // of the picture: png, jpeg or webp
+    std::string picture;
+    BugText text;
+};
+
 class Client {
 public:
     explicit Client(HttpSend send = {});
@@ -186,6 +204,10 @@ public:
     // A debug engine is what the Defold editor runs. Its events are tests, unless configure_analytics says otherwise.
     void set_debug_engine(bool debug);
     void update(int64_t now_ms = 0);
+    // The engine can read its own picture. It calls take_picture after a frame when picture_wanted is true.
+    void set_can_take_picture(bool can) { can_take_picture_ = can; }
+    bool picture_wanted() const { return picture_state_ == "waiting"; }
+    void take_picture(const uint8_t* bgra, int width, int height);
     void set_storage_dir(const std::string& dir);
     std::string storage_dir() const { return storage_dir_; }
     void emit(const std::string& event, const std::string& json);
@@ -197,6 +219,15 @@ private:
     Result analytics_dispatch(const CallInput& in);
     Result report_bug(const CallInput& in, Host* host);
     Result bug_report_result(Host* host);
+    HttpRequest bug_request(const BugText& bug, const std::string& picture, const std::string& type, const std::string& id, bool signed_in) const;
+    std::string saved_bug_file(int slot) const;
+    bool read_saved_bug(const std::string& path, int64_t now_sec, SavedBug& out) const;
+    std::string bug_owner() const;
+    Result save_bug_report(const CallInput& in);
+    Result saved_bug_reports(const CallInput& in, bool clear);
+    void send_saved_bugs(int64_t now_ms);
+    Result bug_picture_call(const CallInput& in);
+    void drop_picture();
     std::string game_uid() const { return connect_game_uid_.empty() ? app_id_ : connect_game_uid_; }
     void ensure_analytics_loaded(int64_t now_sec);
     void load_state_from_disk();
@@ -229,6 +260,15 @@ private:
     int64_t last_send_ms_ = 0;
     std::shared_ptr<BugReport> bug_;
     int bug_call_ = 0;
+    std::shared_ptr<BugReport> resending_; // a saved report on its way
+    int resend_slot_ = 0;
+    std::string resend_who_;
+    std::string resend_after_;
+    bool can_take_picture_ = false;
+    std::string picture_state_ = "none"; // none, waiting, ready or unavailable
+    std::string picture_path_;
+    int picture_width_ = 0;
+    int picture_height_ = 0;
     bool native_ready_ = false;
     SocketSend socket_;
     TokenCache tokens_;

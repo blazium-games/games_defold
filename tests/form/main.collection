@@ -1,0 +1,9 @@
+name: "main"
+instances {
+  id: "form"
+  prototype: "/blazium_games/bug_form/bug_form.go"
+}
+embedded_instances {
+  id: "game"
+  data: "components { id: \"script\" component: \"/form/main.script\" }"
+}

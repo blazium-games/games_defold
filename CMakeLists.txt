@@ -5,7 +5,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_library(blazium_games_core STATIC
-  blazium_games/src/core/blazium_api.cpp)
+  blazium_games/src/core/blazium_api.cpp
+  blazium_games/src/core/blazium_jpeg.cpp)
 target_include_directories(blazium_games_core PUBLIC
   blazium_games/src)
 

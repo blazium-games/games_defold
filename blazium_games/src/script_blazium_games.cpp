@@ -10,6 +10,7 @@
 #if !defined(__EMSCRIPTEN__)
 
 #include "blazium_bind.h"
+#include "blazium_picture.h"
 
 #include <dmsdk/dlib/http.h>
 #include <dmsdk/extension/extension.hpp>
@@ -98,6 +99,7 @@ static dmExtension::Result Initialize(dmExtension::Params* params) {
         }
     });
     BlaziumGames_SetRuntime(&g_Client, 0, false);
+    BlaziumGames_WatchPicture(&g_Client);
     BlaziumGames_Register(params->m_L);
     dmLogInfo("blazium_games: registered");
     return dmExtension::RESULT_OK;
@@ -110,12 +112,14 @@ static dmExtension::Result Update(dmExtension::Params*) {
 
 static dmExtension::Result Finalize(dmExtension::Params*) {
     g_Client.set_http(blazium::HttpStart());
+    BlaziumGames_WatchPicture(0);
     BlaziumGames_SetRuntime(0, 0, false);
     return dmExtension::RESULT_OK;
 }
 
 static dmExtension::Result RegisterExtension(dmExtension::HExtension extension) {
     dmExtension::SetInitializeFn(extension, Initialize);
+    BlaziumGames_RegisterPicture(extension);
     dmExtension::SetUpdateFn(extension, Update);
     dmExtension::SetFinalizeFn(extension, Finalize);
     return dmExtension::RESULT_OK;

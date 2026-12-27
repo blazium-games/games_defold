@@ -1,0 +1,570 @@
+-- A ready "Report a bug" form. See "Bug report form" in the README.
+--
+-- It takes a picture of the game before it opens and shows it. The picture and the technical details are only
+-- sent when the player ticks them, and nothing is sent before the player presses Send.
+
+local TEXTS = {
+    title = "Report a bug",
+    hint = "What happened, and what did you expect?",
+    picture = "Send this picture",
+    details = "Send technical details (time, engine, operating system and its version, window size, language)",
+    details_log = "Send technical details (time, engine, operating system and its version, window size, language, last log lines)",
+    -- Shown when the game gives "details".
+    details_note = "Send technical details (time, engine, operating system and its version, window size, language, and a note from the game)",
+    details_log_note = "Send technical details (time, engine, operating system and its version, window size, language, last log lines, and a note from the game)",
+    send = "Send",
+    cancel = "Cancel",
+    close = "Close",
+    sending = "Sending...",
+    sent = "Thank you. The report was sent.",
+    saved = "There is no connection. The report is kept on this device and is sent later.",
+    no_picture = "The picture could not be sent. The report was sent without it.",
+    not_available = "This version of the game cannot send reports.",
+}
+
+local COLORS = {
+    shade = vmath.vector4(0, 0, 0, 0.6),
+    panel = vmath.vector4(0.13, 0.14, 0.17, 1),
+    field = vmath.vector4(0.22, 0.24, 0.3, 1),
+    text = vmath.vector4(1, 1, 1, 1),
+    hint = vmath.vector4(0.72, 0.75, 0.82, 1),
+    selected = vmath.vector4(0.15, 0.42, 0.78, 1), -- what the keyboard or gamepad is on
+}
+
+local FONT_SIZE = 32 -- of bug_form.font
+local MAX_TEXT = 4000
+local PICTURE_SECONDS = 2 -- without a picture by then, the form opens without one
+local MOBILE = { Android = true, ["iPhone OS"] = true }
+
+local function api(name, args)
+    if not blazium or not blazium.games or not blazium.games[name] then
+        return { ok = false, error = { code = "NO_HOST", message = "" } }
+    end
+    return json.decode(blazium.games[name](args or {}))
+end
+
+-- Without the last character, not only its last byte.
+local function shorter(text)
+    return (text:gsub("[%z\1-\127\194-\255][\128-\191]*$", ""))
+end
+
+local function length(text)
+    local _, count = text:gsub("[^\128-\191]", "")
+    return count
+end
+
+local function box(self, color)
+    local node = gui.new_box_node(vmath.vector3(), vmath.vector3(1, 1, 0))
+    gui.set_color(node, color)
+    return node
+end
+
+local function label(self, text, color)
+    local node = gui.new_text_node(vmath.vector3(), text)
+    gui.set_font(node, "form")
+    gui.set_color(node, color or self.colors.text)
+    gui.set_line_break(node, true)
+    gui.set_pivot(node, gui.PIVOT_NW)
+    return node
+end
+
+local function text_height(self, node, width, size)
+    local scale = size / FONT_SIZE
+    local font = gui.get_font_resource("form")
+    return resource.get_text_metrics(font, gui.get_text(node), { width = width / scale, line_break = true }).height * scale
+end
+
+-- Puts a box with its left top corner at x, y.
+local function place(node, x, y, w, h)
+    gui.set_position(node, vmath.vector3(x + w / 2, y - h / 2, 0))
+    gui.set_size(node, vmath.vector3(w, h, 0))
+end
+
+local function place_text(node, x, y, w, size, center)
+    local scale = size / FONT_SIZE
+    gui.set_scale(node, vmath.vector3(scale, scale, 1))
+    gui.set_size(node, vmath.vector3(w / scale, 1, 0))
+    gui.set_pivot(node, center and gui.PIVOT_N or gui.PIVOT_NW)
+    gui.set_position(node, vmath.vector3(center and x + w / 2 or x, y, 0))
+end
+
+local function show_text(self)
+    local empty = self.text == "" and self.marked == ""
+    local caret = self.selected == self.controls.field and not self.busy and "|" or ""
+    gui.set_text(self.nodes.input, empty and self.texts.hint or self.text .. self.marked .. caret)
+    gui.set_color(self.nodes.input, empty and self.colors.hint or self.colors.text)
+end
+
+local function layout(self)
+    local n = self.nodes
+    local w, h = window.get_size()
+    self.width, self.height = w, h
+    local mobile = MOBILE[sys.get_sys_info().system_name]
+    local unit = math.max(0.4, math.min(h / (mobile and 560 or 720), w / 400))
+    local text = 15 * unit
+    local gap = 10 * unit
+    local width = math.min(560 * unit, w - 2 * gap)
+    local inner = width - 4 * gap
+    local x = (w - width) / 2 + 2 * gap
+
+    place(n.shade, 0, h, w, h)
+
+    local heights = { title = text_height(self, n.title, inner, text * 1.3), status = 0 }
+    if gui.get_text(n.status) ~= "" then
+        heights.status = text_height(self, n.status, inner, text) + gap
+    end
+    local button = 40 * unit
+    local body = 0
+    if not self.done then
+        heights.field = 96 * unit
+        body = heights.field + gap
+        for _, control in ipairs(self.choices) do
+            control.height = math.max(28 * unit, text_height(self, control.label, inner - 34 * unit, text) + gap)
+            body = body + control.height
+        end
+        heights.shown = 0
+        if n.picture then
+            local left = h - 2 * gap - (4 * gap + heights.title + gap + body + gap + heights.status + button + gap)
+            heights.shown = math.max(30 * unit, math.min(150 * unit, left))
+            body = body + heights.shown + gap
+        end
+    end
+    local height = 4 * gap + heights.title + gap + body + heights.status + button
+    local y = h / 2 + height / 2
+    place(n.panel, (w - width) / 2, y, width, height)
+    y = y - 2 * gap
+    place_text(n.title, x, y, inner, text * 1.3)
+    y = y - heights.title - gap
+
+    if not self.done then
+        place(self.controls.field.box, x, y, inner, heights.field)
+        -- The last lines stay in view while the player types.
+        local tall = text_height(self, n.input, inner - 2 * gap, text)
+        local above = math.max(0, tall - (heights.field - 2 * gap))
+        gui.set_position(n.input, vmath.vector3(-inner / 2 + gap, heights.field / 2 - gap + above, 0))
+        local scale = text / FONT_SIZE
+        gui.set_scale(n.input, vmath.vector3(scale, scale, 1))
+        gui.set_size(n.input, vmath.vector3((inner - 2 * gap) / scale, 1, 0))
+        y = y - heights.field - gap
+        if n.picture then
+            local shown_width = math.min(inner, heights.shown * self.picture_width / self.picture_height)
+            local shown_height = shown_width * self.picture_height / self.picture_width
+            place(n.picture, x + (inner - shown_width) / 2, y, shown_width, shown_height)
+            y = y - heights.shown - gap
+        end
+        for _, control in ipairs(self.choices) do
+            place(control.box, x, y, inner, control.height)
+            local side = 18 * unit
+            place(control.frame, x + 6 * unit, y - (control.height - side) / 2, side, side)
+            for node, inset in pairs({ [control.hole] = 2 * unit, [control.tick] = 5 * unit }) do
+                place(node, x + 6 * unit + inset, y - (control.height - side) / 2 - inset, side - 2 * inset, side - 2 * inset)
+            end
+            place_text(control.label, x + 34 * unit, y - gap / 2, inner - 34 * unit, text)
+            y = y - control.height
+        end
+    end
+    if heights.status > 0 then
+        place_text(n.status, x, y - gap / 2, inner, text)
+        y = y - heights.status
+    end
+    y = y - gap / 2
+    local buttons = self.done and { self.controls.cancel } or { self.controls.cancel, self.controls.send }
+    local each = (inner - gap * (#buttons - 1)) / #buttons
+    for i, control in ipairs(buttons) do
+        local left = x + (i - 1) * (each + gap)
+        place(control.box, left, y, each, button)
+        place_text(control.label, left, y - (button - text_height(self, control.label, each, text)) / 2, each, text, true)
+    end
+end
+
+local function select(self, control)
+    self.selected = control
+    for _, other in pairs(self.controls) do
+        local plain = (other == self.controls.picture or other == self.controls.details) and self.colors.panel or self.colors.field
+        gui.set_color(other.box, other == control and other ~= self.controls.field and self.colors.selected or plain)
+    end
+    gui.set_color(self.controls.field.box, control == self.controls.field and self.colors.selected * 0.6 + vmath.vector4(0, 0, 0, 0.4) or self.colors.field)
+    if control == self.controls.field then
+        gui.show_keyboard(gui.KEYBOARD_TYPE_DEFAULT, false)
+    else
+        gui.hide_keyboard()
+        self.marked = ""
+    end
+    show_text(self)
+    layout(self)
+end
+
+local function say(self, text)
+    gui.set_text(self.nodes.status, text or "")
+    layout(self)
+end
+
+local function tick(self, control, on)
+    control.on = on
+    gui.set_enabled(control.tick, on)
+    if control == self.controls.picture and self.nodes.picture then
+        gui.set_alpha(self.nodes.picture, on and 1 or 0.3)
+    end
+end
+
+local function close(self)
+    if not self.open then
+        return
+    end
+    self.open = false
+    self.shown = false
+    gui.hide_keyboard()
+    if self.nodes then
+        for _, node in ipairs(self.roots) do
+            gui.delete_node(node)
+        end
+        if self.nodes.picture then
+            gui.delete_texture("blazium_bug_picture")
+        end
+        msg.post(".", "release_input_focus")
+    end
+    self.nodes = nil
+    api("drop_bug_picture")
+    msg.post(self.owner, "bug_form_closed")
+end
+
+local function read_file(path)
+    local file = io.open(path, "rb")
+    if not file then
+        return nil
+    end
+    local bytes = file:read("*a")
+    file:close()
+    return bytes
+end
+
+local function show(self, picture)
+    self.shown = true
+    self.nodes = {}
+    self.roots = {}
+    self.controls = {}
+    local function root(node)
+        self.roots[#self.roots + 1] = node
+        return node
+    end
+    self.nodes.shade = root(box(self, self.colors.shade))
+    self.nodes.panel = root(box(self, self.colors.panel))
+    self.nodes.title = root(label(self, self.texts.title))
+
+    local field = { box = root(box(self, self.colors.field)) }
+    gui.set_clipping_mode(field.box, gui.CLIPPING_MODE_STENCIL)
+    self.nodes.input = label(self, "")
+    gui.set_parent(self.nodes.input, field.box)
+    self.controls.field = field
+
+    if picture then
+        local loaded = image.load(read_file(picture.path) or "")
+        if loaded and gui.new_texture("blazium_bug_picture", loaded.width, loaded.height, loaded.type, loaded.buffer, true) == true then
+            self.nodes.picture = root(box(self, vmath.vector4(1)))
+            gui.set_texture(self.nodes.picture, "blazium_bug_picture")
+            self.picture_path = picture.path
+            self.picture_width = loaded.width
+            self.picture_height = loaded.height
+        end
+    end
+    local function choice(text)
+        local control = { box = root(box(self, self.colors.panel)), frame = root(box(self, self.colors.hint)) }
+        control.hole = root(box(self, self.colors.panel))
+        control.tick = root(box(self, self.colors.text))
+        control.label = root(label(self, text))
+        return control
+    end
+    if self.nodes.picture then
+        self.controls.picture = choice(self.texts.picture)
+    end
+    self.controls.details = choice(self.texts["details" .. (self.log ~= "" and "_log" or "") .. (self.extra ~= "" and "_note" or "")])
+    self.nodes.status = root(label(self, ""))
+    for _, name in ipairs({ "cancel", "send" }) do
+        self.controls[name] = { box = root(box(self, self.colors.field)), label = root(label(self, self.texts[name])) }
+    end
+    self.choices = { self.controls.details }
+    if self.controls.picture then
+        table.insert(self.choices, 1, self.controls.picture)
+    end
+    -- From top to bottom, for the keyboard and the gamepad.
+    self.order = { self.controls.field, self.controls.details, self.controls.cancel, self.controls.send }
+    if self.controls.picture then
+        table.insert(self.order, 2, self.controls.picture)
+    end
+    for _, control in ipairs(self.choices) do
+        tick(self, control, false)
+    end
+    msg.post(".", "acquire_input_focus")
+    select(self, self.controls.field)
+end
+
+local function details(self)
+    local info = sys.get_sys_info()
+    local engine = sys.get_engine_info()
+    local w, h = window.get_size()
+    local lines = {
+        "time: " .. os.date("!%Y-%m-%d %H:%M:%SZ"),
+        "engine: Defold " .. engine.version .. (engine.is_debug and " (debug)" or ""),
+        "system: " .. info.system_name .. " " .. info.system_version,
+        "window: " .. w .. " x " .. h,
+        "language: " .. info.language,
+    }
+    if self.extra ~= "" then
+        lines[#lines + 1] = "\n" .. self.extra
+    end
+    if self.log ~= "" then
+        lines[#lines + 1] = "\n" .. self.log
+    end
+    return table.concat(lines, "\n")
+end
+
+local function report(self)
+    return {
+        message = self.text,
+        log = self.controls.details.on and details(self) or "",
+        client_version = self.version,
+        build_id = self.build_id,
+        report_id = self.report_id,
+        screenshot_path = self.controls.picture and self.controls.picture.on and self.picture_path or "",
+    }
+end
+
+local function answer(self, state, data, reason)
+    self.busy = false
+    local texts = self.texts
+    if state == "failed" then
+        say(self, reason ~= "" and reason or texts.not_available)
+        select(self, self.controls.send)
+    else
+        self.done = true
+        for _, control in pairs({ self.controls.field, self.controls.picture, self.controls.details, self.controls.send }) do
+            for _, node in pairs(control) do
+                if type(node) == "userdata" then
+                    gui.set_enabled(node, false)
+                end
+            end
+        end
+        if self.nodes.picture then
+            gui.set_enabled(self.nodes.picture, false)
+        end
+        self.order = { self.controls.cancel }
+        gui.set_text(self.controls.cancel.label, texts.close)
+        local text = state == "sent" and texts.sent or texts.saved
+        if data.screenshot_missing and data.screenshot_missing ~= "" then
+            text = text .. "\n" .. texts.no_picture
+        end
+        say(self, text)
+        select(self, self.controls.cancel)
+    end
+    msg.post(self.owner, "bug_form_answer", { state = state, bug_uid = data.bug_uid or "", code = data.code or "" })
+end
+
+local function failed(self, code, message)
+    if code == "NETWORK" then
+        local kept = api("save_bug_report", report(self))
+        if kept.ok then
+            answer(self, "saved", kept.data)
+            return
+        end
+        if kept.error and kept.error.code == "TOO_MANY_SAVED" then
+            code, message = kept.error.code, kept.error.message
+        end
+    end
+    answer(self, "failed", { code = code }, message or "")
+end
+
+local function take_answer(self, data)
+    self.report_id = data.report_id or self.report_id
+    if data.pending then
+        return
+    end
+    if data.state == "sent" then
+        answer(self, "sent", data)
+    elseif data.state == "failed" then
+        failed(self, data.code, data.message)
+    end
+end
+
+local function send(self)
+    self.text = self.text .. self.marked
+    self.marked = ""
+    if not self.text:find("%S") then
+        say(self, self.texts.hint)
+        select(self, self.controls.field)
+        return
+    end
+    -- The same text is the same report, however often the player presses Send.
+    if self.sent_text ~= self.text then
+        self.sent_text = self.text
+        self.report_id = nil
+    end
+    self.busy = true
+    show_text(self)
+    say(self, self.texts.sending)
+    self.send_in = 2 -- frames, so that the player sees it
+end
+
+local function press(self, control)
+    if control == self.controls.cancel then
+        close(self)
+    elseif self.busy then
+        return
+    elseif control == self.controls.send then
+        send(self)
+    elseif control ~= self.controls.field then
+        tick(self, control, not control.on)
+    end
+end
+
+local function step(self, by)
+    local at = 1
+    for i, control in ipairs(self.order) do
+        if control == self.selected then
+            at = i
+        end
+    end
+    select(self, self.order[(at - 1 + by) % #self.order + 1])
+end
+
+function init(self)
+    self.open = false
+    gui.set_render_order(15)
+end
+
+function final(self)
+    if self.open then
+        api("drop_bug_picture")
+    end
+end
+
+function on_message(self, message_id, message, sender)
+    if message_id == hash("open_bug_form") and not self.open then
+        self.open = true
+        self.shown = false
+        self.done = false
+        self.busy = false
+        self.shift = false
+        self.owner = sender
+        self.text = ""
+        self.marked = ""
+        self.report_id = nil
+        self.sent_text = nil
+        self.picture_path = nil
+        self.texts = {}
+        for name, text in pairs(TEXTS) do
+            self.texts[name] = message.texts and message.texts[name] or text
+        end
+        self.colors = {}
+        for name, color in pairs(COLORS) do
+            self.colors[name] = message.colors and message.colors[name] or color
+        end
+        self.extra = message.details or ""
+        self.log = message.log or ""
+        self.build_id = message.build_id or ""
+        self.version = message.client_version or sys.get_config_string("project.version", "")
+        self.wait_until = socket.gettime() + PICTURE_SECONDS
+        api("take_bug_picture")
+    elseif message_id == hash("close_bug_form") then
+        close(self)
+    end
+end
+
+function update(self, dt)
+    if not self.open then
+        return
+    end
+    if not self.shown then
+        local picture = api("bug_picture")
+        local state = picture.ok and picture.data.state or "unavailable"
+        if state ~= "waiting" or socket.gettime() > self.wait_until then
+            show(self, state == "ready" and picture.data or nil)
+        end
+        return
+    end
+    local w, h = window.get_size()
+    if w ~= self.width or h ~= self.height then
+        layout(self)
+    end
+    if not self.busy then
+        return
+    end
+    if self.send_in then
+        self.send_in = self.send_in - 1
+        if self.send_in <= 0 then
+            self.send_in = nil
+            local result = api("report_bug", report(self))
+            if result.ok then
+                take_answer(self, result.data)
+            else
+                -- A refusal that came at once. The id is the same for another try.
+                local last = api("bug_report_result")
+                self.report_id = last.ok and last.data.report_id or self.report_id
+                failed(self, result.error.code, result.error.message)
+            end
+        end
+        return
+    end
+    local result = api("bug_report_result")
+    if result.ok then
+        take_answer(self, result.data)
+    end
+end
+
+-- Everything ends here while the form is open, so that the game behind it does not react.
+function on_input(self, action_id, action)
+    if not self.shown then
+        return false
+    end
+    local writing = self.selected == self.controls.field and not self.busy and not self.done
+    if action_id == hash("shift") then
+        self.shift = not action.released
+    elseif action_id == hash("text") then
+        if writing and length(self.text) < MAX_TEXT then
+            self.text = self.text .. action.text
+            self.marked = ""
+            show_text(self)
+            layout(self)
+        end
+    elseif action_id == hash("marked_text") then
+        if writing then
+            self.marked = action.text or ""
+            show_text(self)
+            layout(self)
+        end
+    elseif action_id == hash("backspace") then
+        if writing and (action.pressed or action.repeated) then
+            self.text = shorter(self.text)
+            show_text(self)
+            layout(self)
+        end
+    elseif action_id == hash("touch") and action.pressed then
+        for _, control in ipairs(self.order) do
+            if gui.pick_node(control.box, action.x, action.y) then
+                select(self, control)
+                press(self, control)
+                break
+            end
+        end
+    elseif action.pressed or action.repeated then
+        if action_id == hash("tab") then
+            step(self, self.shift and -1 or 1)
+        elseif action_id == hash("down") or (action_id == hash("right") and not writing) then
+            step(self, 1)
+        elseif action_id == hash("up") or (action_id == hash("left") and not writing) then
+            step(self, -1)
+        elseif action.pressed and action_id == hash("esc") then
+            if writing then
+                step(self, 1) -- first ends the writing, a second press closes the form
+            else
+                close(self)
+            end
+        elseif action.pressed and action_id == hash("enter") and writing then
+            self.text = self.text .. "\n"
+            show_text(self)
+            layout(self)
+        elseif action.pressed and (action_id == hash("enter") or action_id == hash("press")) then
+            press(self, self.selected)
+        end
+    end
+    return true
+end
