@@ -26,7 +26,25 @@ target_include_directories(blazium_lua_bind_tests PRIVATE
   blazium_games/src)
 target_link_libraries(blazium_lua_bind_tests PRIVATE blazium_games_core)
 
+# The game loads the library by this name from its own folder.
+add_library(blazium_standin SHARED tests/standin_library.cpp)
+add_executable(blazium_library_tests tests/test_library.cpp)
+target_link_libraries(blazium_library_tests PRIVATE blazium_games_core)
+add_dependencies(blazium_library_tests blazium_standin)
+if(WIN32)
+  set_target_properties(blazium_standin PROPERTIES PREFIX "" OUTPUT_NAME blazium_api64)
+else()
+  set_target_properties(blazium_standin PROPERTIES PREFIX "lib" OUTPUT_NAME blazium_api SUFFIX ".so")
+endif()
+set_target_properties(blazium_standin blazium_library_tests PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/library_test/$<CONFIG>
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/library_test/$<CONFIG>)
+
 enable_testing()
+add_test(NAME library COMMAND blazium_library_tests)
+if(NOT WIN32)
+  set_tests_properties(library PROPERTIES ENVIRONMENT "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:blazium_standin>")
+endif()
 add_test(NAME portable COMMAND blazium_portable_tests)
 add_test(NAME core COMMAND blazium_core_tests)
 add_test(NAME lua_bind COMMAND blazium_lua_bind_tests)

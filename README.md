@@ -30,6 +30,15 @@ The extension uses the public Defold SDK. CI tests Defold 1.14.2. Analytics and 
 
 When `blazium.games.request_scoped_token` succeeds, the token is `result.data.token` on every platform. In version 1.0.0 it was `result.data.data.token` on desktop and phones, and that still works.
 
+### Games with the native library
+
+Put `blazium_api64.dll` or `libblazium_api.so` and your `game.blaze` next to the game, then call `blazium.games.init()` once. After that the library signs the player in, keeps the session and gives the tokens. If `init` fails, the extension connects by itself, as in a game without the library.
+
+- `start_login()` returns at once. Call `is_signed_in()` about twice a second: `result.data.signed_in` says when it is done. Until then `result.data.login` has the `state` and the `login_url` to show.
+- `set_stat({ slug = "wins", value = 3 })`, `unlock_achievement({ slug = "first_win" })` and the other calls take the same names as the service.
+- `not_supported` means that the library has no such function, and `library_too_old` that your copy misses one.
+- Up to version 1.1.0 most of these calls failed with `library_not_loaded` although the library was there.
+
 ## Analytics, persistent queue and Lua tables
 
 All `blazium.games` calls accept native Lua tables (and keep raw JSON strings working for backward compatibility).
