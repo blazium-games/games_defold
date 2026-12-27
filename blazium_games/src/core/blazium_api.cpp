@@ -1410,7 +1410,7 @@ Result Client::enqueue_analytics_event(const std::string& event_name,
     }
     if (!is_launch_event(event_name)) {
         add_raw("platform", json_quote(current_platform()));
-        add_raw("sdk_version", json_quote("blazium-defold/1.0.0"));
+        add_raw("sdk_version", json_quote("blazium-defold/1.1.1"));
         if (!language_.empty()) add_raw("language", json_quote(language_));
         if (!app_version_.empty()) add_raw("app_version", json_quote(app_version_));
         if (!engine_version_.empty()) add_raw("engine_version", json_quote(engine_version_));
@@ -1651,7 +1651,14 @@ void Client::take_batch_answer(int64_t now_ms) {
 }
 
 // Called for each frame of a desktop or phone game. Sends waiting events once a minute, and at once in test mode.
+namespace {
+void native_run_callbacks();
+}
+
 void Client::update(int64_t now_ms) {
+    if (native_ready_) {
+        native_run_callbacks();
+    }
     if (http_) {
         send_saved_bugs(current_unix_ms(now_ms));
     }
@@ -2397,72 +2404,218 @@ Result native_answer(const std::string& text) {
     return ok_data(text.empty() ? "{}" : text);
 }
 
-Result call_native(const CallInput& in) {
-    if (native_symbol("BlaziumAPI_InitFlat") == nullptr && native_symbol("BlaziumAPI_StartLogin") == nullptr) {
-        static bool loaded = false;
-        static bool checked = false;
-        if (!checked) {
-            checked = true;
-#ifdef _WIN32
-            loaded = LoadLibraryA("blazium_api64.dll") != nullptr;
-#elif defined(__EMSCRIPTEN__)
-            loaded = false;
-#else
-            loaded = dlopen("libblazium_api.so", RTLD_NOW) != nullptr;
-#endif
-        }
-        if (!loaded) {
-            return fail("library_not_loaded", "blazium_api is not loaded");
-        }
+// These are the functions of blazium_api_flat.h. The library copies nothing out of the strings after the call.
+template <typename... Args>
+Result native_text(const char* symbol, Args... args) {
+    auto fn = reinterpret_cast<const char* (*)(Args...)>(native_symbol(symbol));
+    if (fn == nullptr) {
+        return fail("library_too_old", std::string(symbol) + " is missing");
     }
-    if (in.table == "games" && in.name == "init") {
-        using Init = int (*)(void*);
-        auto fn = reinterpret_cast<Init>(native_symbol("BlaziumAPI_InitFlat"));
-        if (fn == nullptr) {
-            return fail("library_too_old", "BlaziumAPI_InitFlat is missing");
-        }
-        char err[256] = {};
-        const int code = fn(err);
-        if (code != 0) {
-            return fail("FailedGeneric", err[0] ? err : "init failed");
-        }
-        return ok_data("{}");
-    }
-    const std::string symbol = std::string("BlaziumAPI_") + in.name;
-    using Str0 = const char* (*)();
-    using Str1 = const char* (*)(const char*);
-    if (in.name == "bug_notices") {
-        if (auto fn = reinterpret_cast<Str0>(native_symbol("BlaziumAPI_BugNotices"))) {
-            const char* text = fn();
-            return native_answer(text ? text : "");
-        }
-        return fail("library_too_old", "BlaziumAPI_BugNotices is missing");
-    }
-    if (in.name == "ack_bug_notices") {
-        if (auto fn = reinterpret_cast<Str1>(native_symbol("BlaziumAPI_AckBugNotices"))) {
-            std::string uids;
-            find_raw_field(parse_top_level_object(in.args_json), "uids", uids);
-            const char* text = fn(uids.c_str());
-            return native_answer(text ? text : "");
-        }
-        return fail("library_too_old", "BlaziumAPI_AckBugNotices is missing");
-    }
-    if (auto fn = reinterpret_cast<Str1>(native_symbol(symbol.c_str()))) {
-        const char* text = fn(in.args_json.c_str());
-        if (text == nullptr) {
-            return fail("library_too_old", symbol + " returned nothing");
-        }
-        return ok_data(text);
-    }
-    if (auto fn = reinterpret_cast<Str0>(native_symbol(symbol.c_str()))) {
-        const char* text = fn();
-        return ok_data(text ? text : "{}");
-    }
-    return fail("library_not_loaded", "blazium_api is not loaded");
+    const char* text = fn(args...);
+    return native_answer(text ? text : "");
 }
 
-bool native_library_loaded() {
-    return native_symbol("BlaziumAPI_InitFlat") != nullptr;
+template <typename... Args>
+Result native_void(const char* symbol, Args... args) {
+    auto fn = reinterpret_cast<void (*)(Args...)>(native_symbol(symbol));
+    if (fn == nullptr) {
+        return fail("library_too_old", std::string(symbol) + " is missing");
+    }
+    fn(args...);
+    return ok_data("{}");
+}
+
+// Who is signed in, with the names that the browser uses, and in "login" how far a sign-in is.
+Result native_player() {
+    auto logged = reinterpret_cast<int (*)()>(native_symbol("BlaziumAPI_IBlaziumUser_BLoggedOn"));
+    if (logged == nullptr) {
+        return fail("library_too_old", "BlaziumAPI_IBlaziumUser_BLoggedOn is missing");
+    }
+    const bool on = logged() != 0;
+    std::string out = std::string("{\"signed_in\":") + (on ? "true" : "false") + ",\"guest\":" + (on ? "false" : "true");
+    auto add = [&](const char* name, const char* symbol) {
+        auto fn = reinterpret_cast<const char* (*)()>(native_symbol(symbol));
+        const char* text = fn ? fn() : nullptr;
+        if (text != nullptr && text[0] != 0) {
+            out += std::string(",\"") + name + "\":" + json_quote(text);
+        }
+    };
+    if (on) {
+        add("user_id", "BlaziumAPI_IBlaziumUser_GetUserUid");
+        add("display_name", "BlaziumAPI_IBlaziumUser_GetDisplayName");
+        add("avatar_url", "BlaziumAPI_IBlaziumUser_GetAvatarUrl");
+        add("username", "BlaziumAPI_IBlaziumUser_GetUsername");
+    }
+    add("game_uid", "BlaziumAPI_IBlaziumUser_GetGameUid");
+    if (auto fn = reinterpret_cast<const char* (*)()>(native_symbol("BlaziumAPI_LoginState"))) {
+        const char* text = fn();
+        if (text != nullptr && text[0] == '{') {
+            out += std::string(",\"login\":") + text;
+        }
+    }
+    return ok_data(out + "}");
+}
+
+Result native_token(const std::string& audience) {
+    const Result answer = native_text("BlaziumAPI_RequestToken", audience.c_str());
+    if (!answer.ok || answer.data_json.size() <= 2) {
+        return answer;
+    }
+    return ok_data("{\"data\":" + answer.data_json + "," + answer.data_json.substr(1));
+}
+
+// The library has its own names and takes separate arguments, so each call is written out. ready is true
+// after init: the library knows the game and the player only then.
+Result call_native(const CallInput& in, bool ready) {
+    if (native_symbol("BlaziumAPI_InitFlat") == nullptr) {
+        return fail("library_not_loaded", "blazium_api is not loaded");
+    }
+    const auto args = parse_top_level_object(in.args_json);
+    const auto text = [&](const char* name) { return find_string_field(args, name); };
+    const auto number = [&](const char* name) {
+        int64_t value = 0;
+        find_int64_field(args, name, value);
+        return value;
+    };
+    const auto raw = [&](const char* name, const char* otherwise) {
+        std::string value;
+        return find_raw_field(args, name, value) ? value : std::string(otherwise);
+    };
+    const std::string& name = in.name;
+
+    if (in.table == "games") {
+        if (name == "init") {
+            char err[1024] = {}; // BlaziumErrMsg
+            const int code = reinterpret_cast<int (*)(char*)>(native_symbol("BlaziumAPI_InitFlat"))(err);
+            return code == 0 ? ok_data("{}") : fail("FailedGeneric", err[0] ? err : "init failed");
+        }
+        // A server has its own key and no player, so these need no init.
+        const std::string key = text("server_key"), user = text("user_uid"), slug = text("slug");
+        if (name == "server_unlock_achievement") {
+            return native_text("BlaziumGameServer_UnlockAchievement", key.c_str(), user.c_str(), slug.c_str());
+        }
+        if (name == "server_set_stat") {
+            return native_text("BlaziumGameServer_SetStat", key.c_str(), user.c_str(), slug.c_str(), number("value"));
+        }
+        if (name == "server_record_event") {
+            return native_text("BlaziumGameServer_RecordEvent", key.c_str(), user.c_str(), text("name").c_str());
+        }
+        if (name == "server_progress") {
+            return native_text("BlaziumAPI_ServerProgressRead", key.c_str(), user.c_str());
+        }
+    }
+    if (!ready) {
+        return fail("not_initialized", "call blazium.games.init first");
+    }
+    if (in.table == "games") {
+        const std::string slug = text("slug"), request = text("request_id"), item = text("item_id");
+        if (name == "shutdown") {
+            return native_void("BlaziumAPI_Shutdown");
+        }
+        if (name == "start_login") {
+            return native_text("BlaziumAPI_StartLogin");
+        }
+        if (name == "cancel_login") {
+            return native_text("BlaziumAPI_CancelLogin");
+        }
+        if (name == "logout") {
+            return native_text("BlaziumAPI_Logout");
+        }
+        if (name == "restore_session" || name == "restore_session_from") {
+            // Without a token: init has already put back the session that the library saved.
+            const std::string token = text("token");
+            return token.empty() ? native_player() : native_text("BlaziumAPI_RestoreSession", token.c_str());
+        }
+        if (name == "export_session") {
+            auto fn = reinterpret_cast<const char* (*)()>(native_symbol("BlaziumAPI_ExportSession"));
+            if (fn == nullptr) {
+                return fail("library_too_old", "BlaziumAPI_ExportSession is missing");
+            }
+            const char* token = fn(); // the token itself, not JSON
+            return ok_data("{\"jwt\":" + json_quote(token ? token : "") + "}");
+        }
+        // The library renews the session by itself, so refresh_session only says who is signed in.
+        if (name == "is_signed_in" || name == "refresh_session" || name == "logged_on" || name == "user_uid" ||
+            name == "display_name" || name == "avatar_url" || name == "username") {
+            return native_player();
+        }
+        if (name == "sign_in_with_steam_ticket") {
+            return native_text("BlaziumAPI_SignInWithSteamTicket", text("ticket").c_str());
+        }
+        if (name == "request_scoped_token") {
+            const std::string audience = text("audience");
+            return native_token(audience.empty() ? "lobby" : audience);
+        }
+        if (name == "forget_scoped_tokens") {
+            return native_void("BlaziumAPI_ForgetTokens");
+        }
+        if (name == "bug_notices") {
+            return native_text("BlaziumAPI_BugNotices");
+        }
+        if (name == "ack_bug_notices") {
+            return native_text("BlaziumAPI_AckBugNotices", raw("uids", "[]").c_str());
+        }
+        if (name == "patch_notices") {
+            return native_text("BlaziumAPI_PatchNotices");
+        }
+        if (name == "ack_patch_notices") {
+            return native_text("BlaziumAPI_AckPatchNotices", raw("uids", "[]").c_str());
+        }
+        if (name == "ownership") {
+            return native_text("BlaziumAPI_Ownership", text("edition").c_str(), text("listing_uid").c_str());
+        }
+        if (name == "progress") {
+            return native_text("BlaziumAPI_Progress");
+        }
+        if (name == "unlock_achievement") {
+            return native_text("BlaziumAPI_UnlockAchievement", slug.c_str());
+        }
+        if (name == "set_stat") {
+            return native_text("BlaziumAPI_SetStat", slug.c_str(), number("value"));
+        }
+        if (name == "set_presence") {
+            return native_text("BlaziumAPI_SetPresence", text("status").c_str());
+        }
+        if (name == "transfer_item") {
+            return native_text("BlaziumAPI_TransferItem", raw("item_ids", "[]").c_str(), number("itemdef_id"), number("count"),
+                               text("direction").c_str(), request.c_str());
+        }
+        if (name == "socket_item") {
+            return native_text("BlaziumAPI_SocketItem", text("parent_id").c_str(), text("child_id").c_str(), number("index"), request.c_str());
+        }
+        if (name == "unsocket_item") {
+            return native_text("BlaziumAPI_UnsocketItem", text("child_id").c_str(), request.c_str());
+        }
+        if (name == "set_item_stats") {
+            return native_text("BlaziumAPI_SetItemStats", item.c_str(), raw("stats", "{}").c_str(), request.c_str());
+        }
+        if (name == "use_item") {
+            return native_text("BlaziumAPI_UseItem", item.c_str(), request.c_str());
+        }
+    } else if (in.table == "lobby") {
+        if (name == "create_lobby") {
+            return native_text("BlaziumAPI_CreateLobby", text("lobby_type").c_str());
+        }
+        if (name == "join_lobby") {
+            return native_text("BlaziumAPI_JoinLobby", text("lobby_id").c_str());
+        }
+        if (name == "leave_lobby") {
+            return native_text("BlaziumAPI_LeaveLobby");
+        }
+    } else if (name == "fetch_ice" || name == "ice_servers") {
+        return native_text("BlaziumAPI_FetchIce", text("session_id").c_str());
+    } else if (name == "prompt_sign_in") {
+        return native_text("BlaziumAPI_StartLogin");
+    } else if (name == "lobby_token") {
+        return native_token("lobby");
+    }
+    return fail("not_supported", "blazium_api has no function for " + in.table + "." + name);
+}
+
+void native_run_callbacks() {
+    if (auto fn = reinterpret_cast<void (*)()>(native_symbol("BlaziumAPI_RunCallbacks"))) {
+        fn();
+    }
 }
 
 } // namespace
@@ -3503,21 +3656,21 @@ Result Client::call(const CallInput& in, Host* host) {
         }
         if (in.table == "lobby" && (in.name == "send_action" || in.name == "send_chat" || in.name == "set_ready" ||
                                     in.name == "kick" || in.name == "start_game" || in.name == "get_lobby_data")) {
-            if (!native_library_loaded() && !connect_jwt_.empty()) {
+            if (!native_ready_ && !connect_jwt_.empty()) {
                 return connect_lobby(in);
             }
             const std::string frame = lobby_.send_op(in.name, in.args_json, in.now_ms);
             return ok_data(std::string("{\"frame\":") + "\"" + json_escape(frame) + "\"}");
         }
-        if (!native_library_loaded()) {
+        if (!native_ready_) {
             const Result connected = connect_dispatch(in);
             if (connected.code != "unhandled") {
                 return connected;
             }
         }
-        const Result native = call_native(in);
+        const Result native = call_native(in, native_ready_);
         if (in.table == "games" && in.name == "init") {
-            native_ready_ = native.ok;
+            native_ready_ = native_ready_ || native.ok; // a second init is refused, but the first still holds
         } else if (in.table == "games" && in.name == "shutdown") {
             native_ready_ = false;
         }
@@ -3525,7 +3678,10 @@ Result Client::call(const CallInput& in, Host* host) {
     }
     if (in.name == "forget_scoped_tokens" || in.name == "cancel_login") {
         tokens_.forget();
-        if (in.name == "cancel_login" && !in.web && !native_library_loaded()) {
+        if (!in.web && native_ready_) {
+            return call_native(in, native_ready_);
+        }
+        if (in.name == "cancel_login" && !in.web) {
             const Result connected = connect_dispatch(in);
             if (connected.code != "unhandled") {
                 return connected;
