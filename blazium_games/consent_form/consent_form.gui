@@ -1,0 +1,8 @@
+script: "/blazium_games/consent_form/consent_form.gui_script"
+fonts {
+  name: "form"
+  font: "/blazium_games/bug_form/bug_form.font"
+}
+material: "/builtins/materials/gui.material"
+adjust_reference: ADJUST_REFERENCE_DISABLED
+max_nodes: 64

@@ -229,6 +229,8 @@ constexpr size_t kMaxEventBytes = 4096;
 constexpr size_t kMaxBatchEvents = 100;
 constexpr size_t kMaxRequestBytes = 256 * 1024;
 constexpr size_t kMaxGlobalFields = 3;
+constexpr int kPlaySessionText = 2; // the first consent text that names play sessions
+constexpr int64_t kAliveMs = 60000;
 
 Result fail(const std::string& code, const std::string& message, bool retryable = false) {
     Result result;
@@ -957,6 +959,10 @@ void Client::set_storage_dir(const std::string& dir) {
     level_attempts_.clear();
     total_playtime_seconds_ = 0;
     session_count_ = 0;
+    consent_text_ = 0;
+    session_agreed_ = false;
+    session_stored_ = false;
+    killed_run_ = SavedSession();
 }
 
 std::string Client::resolved_storage_dir() const {
@@ -995,11 +1001,15 @@ std::string Client::resolved_storage_dir() const {
 #endif
 }
 
+void Client::new_session_id() {
+    do {
+        session_id_ = new_random_hex32();
+    } while (!install_id_.empty() && session_id_ == install_id_);
+}
+
 std::string Client::ensure_session_id() {
     if (!is_hex32(session_id_)) {
-        do {
-            session_id_ = new_random_hex32();
-        } while (!install_id_.empty() && session_id_ == install_id_);
+        new_session_id();
     }
     return session_id_;
 }
@@ -1044,6 +1054,18 @@ void Client::load_state_from_disk() {
         device_uid_ = saved_id;
     }
     int64_t val = 0;
+    if (consent_ == ConsentState::Granted && find_int64_field(pairs, "consent_text", val) && val > 0 && val < 1000) {
+        consent_text_ = static_cast<int>(val);
+    }
+    std::string session_raw;
+    if (find_raw_field(pairs, "session", session_raw)) {
+        const auto saved = parse_top_level_object(session_raw);
+        killed_run_.id = find_string_field(saved, "id");
+        killed_run_.build_id = find_string_field(saved, "build_id");
+        find_int64_field(saved, "started", killed_run_.started_sec);
+        find_int64_field(saved, "seen", killed_run_.seen_sec);
+        find_bool_field(saved, "agreed", killed_run_.agreed);
+    }
     if (find_int64_field(pairs, "total_playtime_seconds", val) && val >= 0) {
         total_playtime_seconds_ = val;
     }
@@ -1079,6 +1101,16 @@ void Client::save_state_to_disk() const {
     ss << "{\"consent\":" << json_quote(consent_str);
     if (consent_ == ConsentState::Granted && is_hex32(install_id_)) {
         ss << ",\"install_id\":" << json_quote(install_id_);
+    }
+    if (consent_ == ConsentState::Granted && consent_text_ > 0) {
+        ss << ",\"consent_text\":" << consent_text_;
+    }
+    if (session_active_ && session_stored_) {
+        ss << ",\"session\":{\"id\":" << json_quote(session_id_)
+           << ",\"build_id\":" << json_quote(build_id_)
+           << ",\"started\":" << session_started_sec_
+           << ",\"seen\":" << std::max(session_started_sec_, session_seen_sec_)
+           << ",\"agreed\":" << (session_agreed_ ? "true" : "false") << "}";
     }
     ss << ",\"total_playtime_seconds\":" << total_playtime_seconds_;
     ss << ",\"session_count\":" << session_count_;
@@ -1147,6 +1179,7 @@ void Client::load_queue_from_disk(int64_t now_sec) {
         ev.event_name = ev_name;
         ev.queued_at_sec = qat;
         ev.priority = static_cast<int>(prio);
+        find_bool_field(pairs, "agreed", ev.agreed);
         ev.payload_json = payload;
         seen.insert(eid);
         loaded.push_back(std::move(ev));
@@ -1184,6 +1217,7 @@ void Client::save_queue_to_disk() const {
                 << ",\"event\":" << json_quote(ev.event_name)
                 << ",\"queued_at\":" << ev.queued_at_sec
                 << ",\"priority\":" << ev.priority
+                << (ev.agreed ? ",\"agreed\":true" : "")
                 << ",\"payload\":" << ev.payload_json << "}\n";
         }
         out.flush();
@@ -1242,6 +1276,79 @@ void Client::ensure_analytics_loaded(int64_t now_sec) {
         return;
     }
     load_queue_from_disk(now_sec);
+    close_killed_run(now_sec);
+}
+
+bool Client::play_sessions_agreed() const {
+    return can_use_install_id() && consent_text_ >= kPlaySessionText;
+}
+
+int64_t Client::session_seconds(int64_t now_sec) const {
+    return session_started_sec_ > 0 ? std::max<int64_t>(0, std::min<int64_t>(86400, now_sec - session_started_sec_)) : 0;
+}
+
+Result Client::begin_session(int64_t now_sec) {
+    session_active_ = true;
+    session_ended_ = false;
+    session_agreed_ = play_sessions_agreed();
+    session_started_sec_ = now_sec;
+    session_seen_sec_ = now_sec;
+    next_alive_ms_ = now_sec * 1000 + kAliveMs;
+    ++session_count_;
+    const Result started = enqueue_analytics_event("session_start", {}, "", now_sec);
+    session_stored_ = started.ok && consent_allows_tracking() && !reporting_off_;
+    save_state_to_disk();
+    return started;
+}
+
+Result Client::finish_session(int64_t seconds, int64_t now_sec) {
+    total_playtime_seconds_ += seconds;
+    session_active_ = false;
+    session_stored_ = false;
+    session_ended_ = true;
+    save_state_to_disk();
+    return enqueue_analytics_event("session_end", {{"seconds", std::to_string(seconds)}}, "", now_sec);
+}
+
+// The game sends the end itself.
+void Client::forget_session() {
+    if (session_active_) {
+        session_active_ = false;
+        session_stored_ = false;
+        session_ended_ = true;
+        save_state_to_disk();
+    }
+}
+
+// The last run of the game was killed or lost power, so it could not end its session itself.
+void Client::close_killed_run(int64_t now_sec) {
+    const SavedSession run = std::move(killed_run_);
+    killed_run_ = SavedSession();
+    if (!is_hex32(run.id) || run.started_sec <= 0) {
+        return;
+    }
+    const int64_t seen = std::min(now_sec, std::max(run.started_sec, run.seen_sec));
+    const int64_t seconds = std::max<int64_t>(0, std::min<int64_t>(86400, seen - run.started_sec));
+    total_playtime_seconds_ += seconds;
+    save_state_to_disk();
+    // Events carry the build that sends them. After an update that would name the wrong one.
+    if (!consent_allows_tracking() || run.build_id != build_id_ || seen < now_sec - max_queue_age_sec_) {
+        return;
+    }
+    const bool agreed = session_agreed_;
+    session_agreed_ = run.agreed && play_sessions_agreed();
+    enqueue_analytics_event("session_end", {{"seconds", std::to_string(seconds)}, {"ending", json_quote("recovered")}}, "", now_sec, run.id, seen);
+    session_agreed_ = agreed;
+}
+
+void Client::close(int64_t now_ms) {
+    if (!analytics_loaded_ || !session_active_) {
+        return;
+    }
+    const int64_t now_sec = current_unix_ms(now_ms) / 1000;
+    closing_ = true; // the event waits on the disk for the next start
+    finish_session(session_seconds(now_sec), now_sec);
+    closing_ = false;
 }
 
 Result Client::enqueue_analytics_event(const std::string& event_name,
@@ -1337,12 +1444,13 @@ Result Client::enqueue_analytics_event(const std::string& event_name,
     q.event_name = event_name;
     q.queued_at_sec = now_sec;
     q.priority = event_priority(event_name);
+    q.agreed = session_agreed_ && has_id;
     q.payload_json = payload_str;
     queue_.push_back(std::move(q));
     prune_and_cap_queue(now_sec);
     save_queue_to_disk();
 
-    if ((editor_test_ || queue_.size() >= flush_threshold_) && !app_id_.empty() && !build_id_.empty()) {
+    if (!closing_ && (editor_test_ || queue_.size() >= flush_threshold_) && !app_id_.empty() && !build_id_.empty()) {
         flush_analytics_queue(now_sec * 1000, false);
     }
 
@@ -1361,9 +1469,11 @@ struct EventBatch {
     std::vector<std::pair<std::string, std::string>> events; // id and name
 };
 
-HttpRequest Client::next_batch(int64_t now_sec, std::vector<std::pair<std::string, std::string>>& events) const {
+// Events of agreed play sessions and other events never share a request. alive adds a sign of life of the running session.
+HttpRequest Client::next_batch(int64_t now_sec, std::vector<std::pair<std::string, std::string>>& events, bool alive) const {
     const std::string app = game_uid_for_events();
     const bool use_public = !app.empty() && !build_id_.empty();
+    const bool agreed = alive || (!queue_.empty() && queue_.front().agreed);
     std::ostringstream body;
     body << "{\"partial\":true";
     // The service corrects the event times when this clock is wrong.
@@ -1371,13 +1481,17 @@ HttpRequest Client::next_batch(int64_t now_sec, std::vector<std::pair<std::strin
     if (editor_) body << ",\"editor\":true";
     if (debug_build_) body << ",\"debug_build\":true";
     if (editor_test_) body << ",\"editor_test\":true";
+    if (agreed && use_public) body << ",\"sessions_agreed\":true";
     if (!use_public) {
         body << ",\"kind\":\"events\",\"request_id\":" << json_quote(new_random_hex32());
     }
     body << ",\"events\":[";
     size_t used_bytes = 64;
     for (const auto& queued : queue_) {
-        if (events.size() >= kMaxBatchEvents) {
+        if (queued.agreed != agreed) {
+            continue;
+        }
+        if (events.size() + (alive ? 1 : 0) >= kMaxBatchEvents) {
             break;
         }
         const size_t add = queued.payload_json.size() + (events.empty() ? 0 : 1);
@@ -1388,6 +1502,16 @@ HttpRequest Client::next_batch(int64_t now_sec, std::vector<std::pair<std::strin
         body << queued.payload_json;
         used_bytes += add;
         events.emplace_back(queued.event_id, queued.event_name);
+    }
+    if (alive) {
+        // Made only now and never stored, so it has no event id. It names no installation.
+        if (!events.empty()) body << ",";
+        body << "{\"event\":\"session_alive\",\"session_id\":" << json_quote(session_id_) << ",\"client_time\":" << now_sec << ",\"properties\":{";
+        if (!current_screen_.empty() && current_screen_.size() <= 255) {
+            body << "\"scene\":" << json_quote(current_screen_);
+        }
+        body << "}}";
+        events.emplace_back("", "session_alive");
     }
     body << "]}";
 
@@ -1536,7 +1660,19 @@ void Client::update(int64_t now_ms) {
     }
     now_ms = current_unix_ms(now_ms);
     take_batch_answer(now_ms);
-    if (sending_ || queue_.empty() || now_ms < next_retry_ms_) {
+    if (session_active_ && session_stored_ && consent_allows_tracking() && now_ms / 1000 - session_seen_sec_ >= 60) {
+        // If the game is killed, the next start knows how long it ran.
+        session_seen_sec_ = now_ms / 1000;
+        save_state_to_disk();
+    }
+    if (sending_ || now_ms < next_retry_ms_) {
+        return;
+    }
+    if (alive_due(now_ms)) {
+        send_batch(now_ms, true);
+        return;
+    }
+    if (queue_.empty()) {
         return;
     }
     if (!editor_test_ && queue_.size() < flush_threshold_ && now_ms - last_send_ms_ < 60000) {
@@ -1546,6 +1682,35 @@ void Client::update(int64_t now_ms) {
         return;
     }
     flush_analytics_queue(now_ms, false);
+}
+
+// The player agreed, the session runs, and a minute has passed since the last sign of life. Tests are no play sessions.
+bool Client::alive_due(int64_t now_ms) const {
+    return session_active_ && session_agreed_ && session_stored_ && play_sessions_agreed() && !reporting_off_ && !editor_ && !editor_test_ &&
+           !game_uid_for_events().empty() && !build_id_.empty() && now_ms >= next_alive_ms_;
+}
+
+// The engine sends on its own thread. update() takes the answer.
+void Client::send_batch(int64_t now_ms, bool alive) {
+    auto batch = std::make_shared<EventBatch>();
+    const HttpRequest req = next_batch(now_ms / 1000, batch->events, alive);
+    if (alive) {
+        next_alive_ms_ = now_ms + kAliveMs;
+    }
+    // Events that may not share this request do not wait another minute because of it.
+    if (!alive || std::all_of(queue_.begin(), queue_.end(), [](const QueuedEvent& ev) { return ev.agreed; })) {
+        last_send_ms_ = now_ms;
+    }
+    sending_ = batch;
+    const bool started = http_(req, [batch](const HttpResponse& response) {
+        std::lock_guard<std::mutex> hold(batch->lock);
+        batch->response = response;
+        batch->done = true;
+    });
+    if (!started) {
+        std::lock_guard<std::mutex> hold(batch->lock);
+        batch->done = true;
+    }
 }
 
 Result Client::flush_analytics_queue(int64_t now_ms, bool force) {
@@ -1570,21 +1735,8 @@ Result Client::flush_analytics_queue(int64_t now_ms, bool force) {
     }
 
     if (http_) {
-        // The engine sends on its own thread. update() takes the answer.
         if (!sending_) {
-            auto batch = std::make_shared<EventBatch>();
-            const HttpRequest req = next_batch(now_sec, batch->events);
-            last_send_ms_ = now_ms;
-            sending_ = batch;
-            const bool started = http_(req, [batch](const HttpResponse& response) {
-                std::lock_guard<std::mutex> hold(batch->lock);
-                batch->response = response;
-                batch->done = true;
-            });
-            if (!started) {
-                std::lock_guard<std::mutex> hold(batch->lock);
-                batch->done = true;
-            }
+            send_batch(now_ms, false);
         }
         std::ostringstream ss;
         ss << "{\"sent\":0,\"accepted\":0,\"rejected\":0,\"queued\":" << queue_.size() << ",\"sending\":" << sending_->events.size() << "}";
@@ -1681,6 +1833,9 @@ Result Client::analytics_dispatch(const CallInput& in) {
         }
         if (!granted) {
             consent_ = ConsentState::Denied;
+            consent_text_ = 0;
+            session_agreed_ = false;
+            session_stored_ = false;
             queue_.clear();
             install_id_.clear();
             device_uid_.clear();
@@ -1688,6 +1843,15 @@ Result Client::analytics_dispatch(const CallInput& in) {
             save_state_to_disk();
             return ok_data("{\"consent\":\"denied\",\"install_id\":\"\",\"queued\":0}");
         }
+        // Only a window that shows the approved words says which text the player read. The same yes again keeps it.
+        int64_t text = 0;
+        find_int64_field(pairs, "consent_text", text);
+        const bool renew = text >= kPlaySessionText && text < 1000 && !play_sessions_agreed() && session_active_;
+        if (renew && session_stored_) {
+            finish_session(session_seconds(now_sec), now_sec); // under the answer it began with
+        }
+        if (consent_ != ConsentState::Granted) consent_text_ = 0;
+        if (text > 0 && text < 1000) consent_text_ = static_cast<int>(text);
         consent_ = ConsentState::Granted;
         if (!is_hex32(install_id_)) {
             do {
@@ -1695,8 +1859,13 @@ Result Client::analytics_dispatch(const CallInput& in) {
             } while (install_id_ == session_id_);
         }
         device_uid_ = install_id_;
+        if (renew) {
+            new_session_id();
+            begin_session(now_sec);
+        }
         save_state_to_disk();
-        return ok_data(std::string("{\"consent\":\"granted\",\"install_id\":") + json_quote(install_id_) + "}");
+        return ok_data(std::string("{\"consent\":\"granted\",\"install_id\":") + json_quote(install_id_) +
+                       ",\"consent_text\":" + std::to_string(consent_text_) + "}");
     }
 
     if (in.name == "reset_install_id") {
@@ -1706,11 +1875,20 @@ Result Client::analytics_dispatch(const CallInput& in) {
             save_state_to_disk();
             return ok_data("{\"install_id\":\"\"}");
         }
+        // A play session belongs to one installation, or it would tie the old id to the new one.
+        const bool renew = session_active_ && session_agreed_ && session_stored_;
+        if (renew) {
+            finish_session(session_seconds(now_sec), now_sec);
+        }
         const std::string prev = install_id_;
         do {
             install_id_ = new_random_hex32();
         } while (install_id_ == prev || install_id_ == session_id_);
         device_uid_ = install_id_;
+        if (renew) {
+            new_session_id();
+            begin_session(now_sec);
+        }
         save_state_to_disk();
         return ok_data(std::string("{\"install_id\":") + json_quote(install_id_) + "}");
     }
@@ -1725,6 +1903,9 @@ Result Client::analytics_dispatch(const CallInput& in) {
         global_fields_json_.clear();
         player_group_.clear();
         consent_ = ConsentState::Denied;
+        consent_text_ = 0;
+        session_agreed_ = false;
+        session_stored_ = false;
         save_queue_to_disk();
         save_state_to_disk();
         return ok_data("{\"cleared\":true,\"consent\":\"denied\"}");
@@ -1739,6 +1920,8 @@ Result Client::analytics_dispatch(const CallInput& in) {
            << ",\"session_active\":" << (session_active_ ? "true" : "false")
            << ",\"install_id\":" << json_quote(can_use_install_id() ? install_id_ : "")
            << ",\"consent\":" << json_quote(cs)
+           << ",\"consent_text\":" << consent_text_
+           << ",\"play_session_agreed\":" << (session_active_ && session_agreed_ ? "true" : "false")
            << ",\"queued\":" << queue_.size()
            << ",\"total_playtime_seconds\":" << total_playtime_seconds_
            << ",\"session_count\":" << session_count_
@@ -1793,28 +1976,19 @@ Result Client::analytics_dispatch(const CallInput& in) {
         const std::string custom_sid = find_string_field(pairs, "session_id");
         if (is_hex32(custom_sid) && custom_sid != install_id_) {
             session_id_ = custom_sid;
-        } else if (force || !is_hex32(session_id_)) {
-            do {
-                session_id_ = new_random_hex32();
-            } while (!install_id_.empty() && session_id_ == install_id_);
+        } else if (force || session_ended_ || !is_hex32(session_id_)) {
+            new_session_id();
         }
-        session_active_ = true;
-        session_started_sec_ = now_sec;
-        ++session_count_;
-        save_state_to_disk();
-        return enqueue_analytics_event("session_start", {}, "", now_sec);
+        return begin_session(now_sec);
     }
 
     if (in.name == "end_session") {
         int64_t secs = 0;
         if (!find_int64_field(pairs, "seconds", secs)) {
-            secs = session_started_sec_ > 0 ? std::max<int64_t>(0, now_sec - session_started_sec_) : 0;
+            secs = session_seconds(now_sec);
         }
         secs = std::max<int64_t>(0, std::min<int64_t>(86400, secs));
-        session_active_ = false;
-        total_playtime_seconds_ += secs;
-        save_state_to_disk();
-        const Result ended = enqueue_analytics_event("session_end", {{"seconds", std::to_string(secs)}}, "", now_sec);
+        const Result ended = finish_session(secs, now_sec);
         const std::string reason = to_lower(trim(find_string_field(pairs, "reason")));
         bool emit_quit = (reason == "quit");
         find_bool_field(pairs, "quit", emit_quit);
@@ -1865,11 +2039,10 @@ Result Client::analytics_dispatch(const CallInput& in) {
             }
             secs = std::max<int64_t>(0, std::min<int64_t>(86400, secs));
             typed.emplace_back("seconds", std::to_string(secs));
+            forget_session();
         } else if (ev == "session_start" && !session_active_) {
-            session_active_ = true;
-            session_started_sec_ = now_sec;
-            ++session_count_;
-            save_state_to_disk();
+            if (session_ended_) new_session_id();
+            return begin_session(now_sec);
         }
         return enqueue_analytics_event(ev, typed, "", now_sec);
     }
@@ -1919,7 +2092,12 @@ Result Client::analytics_dispatch(const CallInput& in) {
                 const int64_t secs = session_started_sec_ > 0 ? std::max<int64_t>(0, std::min<int64_t>(86400, now_sec - session_started_sec_)) : 0;
                 typed.emplace_back("seconds", std::to_string(secs));
             }
-            const Result r = enqueue_analytics_event(ev, typed, "", now_sec);
+            if (ev == "session_end") {
+                forget_session();
+            } else if (ev == "session_start" && !session_active_ && session_ended_) {
+                new_session_id();
+            }
+            const Result r = ev == "session_start" && !session_active_ ? begin_session(now_sec) : enqueue_analytics_event(ev, typed, "", now_sec);
             if (!r.ok) {
                 return r;
             }
@@ -2448,6 +2626,13 @@ Result Client::connect_dispatch(const CallInput& in) {
     }
     if (response.status < 200 || response.status >= 300) {
         return fail("request_failed", response.body.empty() ? "the request was refused" : response.body);
+    }
+    if (in.name == "request_scoped_token") {
+        // The service puts its answer into "data". The browser gives the token itself, so give it here too.
+        std::string data;
+        if (find_raw_field(parse_top_level_object(response.body), "data", data) && data.size() > 2 && data[0] == '{') {
+            return ok_data("{\"data\":" + data + "," + data.substr(1));
+        }
     }
     return ok_data(response.body.empty() ? "{}" : response.body);
 #endif

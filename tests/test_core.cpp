@@ -136,6 +136,28 @@ int main() {
     expect(host.last_url.find(".discordsays.com/.proxy/blazium/token") != std::string::npos, "discord token url");
     web.args_json = "{\"audience\":\"admin\"}";
     expect(client.call(web, &host).code == "bad_audience", "admin audience is refused");
+    {
+        // On desktop and phones the service puts the token into "data".
+        std::string url;
+        blazium::Client game([&](const blazium::HttpRequest& request) {
+            url = request.url;
+            blazium::HttpResponse answer;
+            answer.status = 200;
+            answer.body = "{\"success\":true,\"data\":{\"audience\":\"lobby\",\"expires_in\":600,\"ok\":true,\"token\":\"scoped\"}}";
+            return answer;
+        });
+        blazium::CallInput input;
+        input.table = "games";
+        input.name = "restore_session";
+        input.args_json = "{\"token\":\"login\",\"game_uid\":\"11111111-1111-4111-8111-111111111111\"}";
+        game.call(input, nullptr);
+        input.name = "request_scoped_token";
+        input.args_json = "{\"audience\":\"lobby\"}";
+        const blazium::Result token = game.call(input, nullptr);
+        expect(token.ok && url == "https://api.blazium.online/api/v1/private/games/11111111-1111-4111-8111-111111111111/tokens", "the scoped token comes from the service");
+        const std::string answer = "{\"audience\":\"lobby\",\"expires_in\":600,\"ok\":true,\"token\":\"scoped\"}";
+        expect(token.data_json == "{\"data\":" + answer + "," + answer.substr(1), "result.data.token holds the token as in a browser, and result.data.data.token still does");
+    }
 
     host.present = false;
     web.origin = "https://game.play.blazium.online";
@@ -691,6 +713,137 @@ int main() {
         expect(sent.size() == 6, "editor_test = false waits like a player's game");
         run("flush", "{}", start + 901000);
         expect(sent.size() == 7 && has(sent[6].body, "\"debug_build\":true") && !has(sent[6].body, "editor_test"), "and still says that it is a debug build");
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // Play sessions: only a yes to the text that names them makes a record, and only such events say so.
+    {
+        const auto dir = std::filesystem::temp_directory_path() / ("blazium_defold_sessions_" + blazium::new_random_hex32());
+        std::error_code ec;
+        const int64_t start = 1798070400000LL;
+        const std::string head = "{\"storage_dir\":\"" + dir.generic_string() + "\",\"app_id\":\"11111111-1111-4111-8111-111111111111\",\"build_id\":\"";
+        std::vector<std::string> sent;
+        auto has = [](const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; };
+        auto count = [](const std::string& text, const std::string& part) {
+            int n = 0;
+            for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++n;
+            return n;
+        };
+        auto online = [&](blazium::Client& game) {
+            game.set_http([&](const blazium::HttpRequest& request, std::function<void(const blazium::HttpResponse&)> done) {
+                sent.push_back(request.body);
+                blazium::HttpResponse r;
+                r.status = 202;
+                r.body = "{\"ok\":true,\"rejected\":[]}";
+                done(r);
+                return true;
+            });
+        };
+        auto run = [&](blazium::Client& game, const std::string& name, const std::string& args, int64_t now) {
+            blazium::CallInput input;
+            input.table = "games";
+            input.name = name;
+            input.args_json = args;
+            input.now_ms = now;
+            return game.call(input, nullptr).data_json;
+        };
+        auto session_of = [&](const std::string& state) { return state.substr(state.find("\"session_id\":\"") + 14, 32); };
+        // Sends all that waits, one request after the other.
+        auto drain = [&](blazium::Client& game, int64_t now) {
+            for (int i = 0; i < 4; ++i) {
+                run(game, "flush", "{}", now);
+                game.update(now);
+            }
+        };
+        {
+            blazium::Client game;
+            online(game);
+            run(game, "configure_analytics", head + "b1\"}", start);
+            run(game, "start_session", "{}", start);
+            run(game, "set_consent", "{\"analytics\":true}", start);
+            run(game, "track", "{\"name\":\"old_yes\"}", start);
+            for (int64_t s = 1; s <= 300; ++s) game.update(start + s * 1000);
+            expect(!sent.empty() && !has(sent[0], "sessions_agreed") && !has(sent[0], "session_alive"), "a plain yes makes no play session record");
+            for (const auto& body : sent) expect(!has(body, "session_alive"), "and no sign of life");
+            const auto before = run(game, "analytics_state", "{}", start + 300000);
+            expect(has(before, "\"consent_text\":0") && has(before, "\"play_session_agreed\":false"), "the state says so");
+
+            // A session that ran under the old yes ends, and a new one starts.
+            run(game, "start_session", "{\"force\":true}", start + 300000);
+            const std::string old_id = session_of(run(game, "analytics_state", "{}", start + 300000));
+            sent.clear();
+            run(game, "set_consent", "{\"analytics\":true,\"consent_text\":2}", start + 310000);
+            const auto after = run(game, "analytics_state", "{}", start + 310000);
+            const std::string new_id = session_of(after);
+            expect(old_id != new_id && has(after, "\"consent_text\":2") && has(after, "\"play_session_agreed\":true"), "the new yes starts a new session");
+            run(game, "screen", "{\"screen\":\"cave\"}", start + 311000);
+            drain(game, start + 312000);
+            expect(sent.size() == 2, "agreed and other events go in two requests");
+            expect(!has(sent[0], "sessions_agreed") && has(sent[0], old_id) && has(sent[0], "session_end") && !has(sent[0], new_id), "the old session is not agreed");
+            expect(count(sent[1], "\"sessions_agreed\":true") == 1 && has(sent[1], new_id) && has(sent[1], "session_start") && !has(sent[1], old_id), "the new session is agreed");
+            expect(!has(sent[0] + sent[1], "\"agreed\""), "the mark itself stays on the device");
+
+            sent.clear();
+            for (int64_t s = 313; s <= 369; ++s) game.update(start + s * 1000);
+            expect(sent.empty(), "no sign of life in the first minute");
+            for (int64_t s = 370; s <= 500; ++s) game.update(start + s * 1000);
+            expect(sent.size() == 3, "then one a minute");
+            const std::string alive = sent.empty() ? "" : sent[0].substr(sent[0].find("\"events\""));
+            expect(has(sent[0], "\"sessions_agreed\":true") && has(alive, "\"session_alive\"") && has(alive, new_id) && has(alive, "\"properties\":{\"scene\":\"cave\"}"),
+                   "the sign of life names the session and the screen");
+            expect(!has(alive, "install_id") && !has(alive, "event_id") && !has(alive, "device_uid"), "and no installation");
+            expect(has(run(game, "analytics_state", "{}", start + 500000), "\"queued\":0"), "it is never stored");
+
+            // The same yes from a settings menu keeps the session and the text.
+            run(game, "set_consent", "{\"analytics\":true}", start + 500000);
+            expect(session_of(run(game, "analytics_state", "{}", start + 500000)) == new_id, "the same yes keeps the session");
+            sent.clear();
+            const std::string first_install = run(game, "device_uid", "{}", start + 500000);
+            run(game, "reset_install_id", "{}", start + 500500);
+            expect(session_of(run(game, "analytics_state", "{}", start + 500500)) != new_id, "a new install id begins a new session");
+            drain(game, start + 501000);
+            expect(count(sent[0], "session_end") == 1 && has(first_install, "device_uid"), "and ends the old one");
+            for (int64_t s = 502; s <= 520; ++s) game.update(start + s * 1000);
+            // The game is killed here: no end_session and no close.
+        }
+        sent.clear();
+        {
+            blazium::Client game;
+            online(game);
+            run(game, "configure_analytics", head + "b1\"}", start + 9000000);
+            drain(game, start + 9000000);
+            expect(sent.size() == 1 && has(sent[0], "\"sessions_agreed\":true") && has(sent[0], "\"ending\":\"recovered\"") && count(sent[0], "\"event\":") == 1,
+                   "the next start closes the killed run");
+            run(game, "start_session", "{}", start + 9000000);
+            game.close(start + 9030000);
+            expect(sent.size() == 1, "closing sends nothing");
+        }
+        sent.clear();
+        {
+            blazium::Client game;
+            online(game);
+            run(game, "configure_analytics", head + "b1\"}", start + 9100000);
+            drain(game, start + 9100000);
+            expect(sent.size() == 1 && has(sent[0], "\"seconds\":30") && !has(sent[0], "recovered") && has(sent[0], "\"sessions_agreed\":true"),
+                   "a normal end waits on the disk and keeps its mark");
+            run(game, "start_session", "{}", start + 9100000);
+        }
+        sent.clear();
+        {
+            blazium::Client game;
+            online(game);
+            run(game, "configure_analytics", head + "b2\"}", start + 9200000);
+            drain(game, start + 9200000);
+            for (const auto& body : sent) expect(!has(body, "recovered"), "an updated game does not close the run of the older build");
+            run(game, "start_session", "{}", start + 9200000);
+            drain(game, start + 9200000);
+            sent.clear();
+            run(game, "set_consent", "{\"analytics\":false}", start + 9201000);
+            for (int64_t s = 1; s <= 300; ++s) game.update(start + 9201000 + s * 1000);
+            expect(sent.empty(), "after a no nothing is sent, also no sign of life");
+            run(game, "set_consent", "{\"analytics\":true}", start + 9600000);
+            expect(has(run(game, "analytics_state", "{}", start + 9600000), "\"consent_text\":0"), "a later plain yes does not bring the old text back");
+        }
         std::filesystem::remove_all(dir, ec);
     }
 

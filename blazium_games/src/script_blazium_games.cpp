@@ -112,6 +112,7 @@ static dmExtension::Result Update(dmExtension::Params*) {
 
 static dmExtension::Result Finalize(dmExtension::Params*) {
     g_Client.set_http(blazium::HttpStart());
+    g_Client.close();
     BlaziumGames_WatchPicture(0);
     BlaziumGames_SetRuntime(0, 0, false);
     return dmExtension::RESULT_OK;
