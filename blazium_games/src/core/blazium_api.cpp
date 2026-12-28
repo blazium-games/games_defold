@@ -956,11 +956,18 @@ void Client::set_socket(SocketSend socket) {
     socket_ = std::move(socket);
 }
 
+namespace {
+void native_user_dir(const std::string& dir);
+}
+
 void Client::set_storage_dir(const std::string& dir) {
     if (storage_dir_ == dir) {
         return;
     }
     storage_dir_ = dir;
+    if (native_ready_) {
+        native_user_dir(resolved_storage_dir());
+    }
     analytics_loaded_ = false;
     install_id_.clear();
     device_uid_.clear();
@@ -2414,6 +2421,15 @@ void* native_symbol(const char* name) {
 #endif
 }
 
+// Older libraries do not know this call. Register only the game's storage folder,
+// never a folder derived from a caller-supplied screenshot path.
+void native_user_dir(const std::string& dir) {
+    using SetDir = const char* (*)(const char*);
+    if (auto set_dir = reinterpret_cast<SetDir>(native_symbol("BlaziumAPI_SetUserDir"))) {
+        set_dir(dir.c_str());
+    }
+}
+
 // The library names its functions in its own way and takes separate arguments, so the calls for bug
 // reports are written out. "" means this library does not have the function.
 std::string native_bug_report(const std::string& message, const std::string& version, const std::string& os,
@@ -2764,7 +2780,7 @@ Result Client::connect_dispatch(const CallInput& in) {
     }
     if (in.table == "games" && in.name == "logout") {
         if (!login_allowed_) {
-            // The service never got this login from here.
+            // This device has not sent the login to the service.
         } else if (http_) {
             HttpRequest leave;
             leave.method = "POST";
@@ -3259,7 +3275,9 @@ Result Client::save_bug_report(const CallInput& in) {
         return fail("NOT_SAVED", "the account of the player is not known"); // never send it as a guest's
     }
     if (game_uid().empty() || (owner.empty() && build.empty())) {
-        return fail("BAD_REQUEST", "call configure_analytics with app_id and build_id, or sign in, before save_bug_report");
+        return fail("BAD_REQUEST", login_allowed_
+            ? "call configure_analytics with app_id and build_id, or sign in, before save_bug_report"
+            : "call configure_analytics with app_id and build_id before save_bug_report");
     }
     const std::string given = value("report_id", "");
     const std::string id = valid_send_key(given) ? given : new_random_hex32();
@@ -3504,7 +3522,9 @@ Result Client::report_bug(const CallInput& in, Host* host) {
         // No answer means the library has no such function. standalone_unsupported means it runs without
         // the launcher. Nothing was sent then, so the service gets the report below.
         if (!text.empty() && (sent.ok || sent.code.find("standalone_unsupported") == std::string::npos)) {
-            if (!shot.empty() && !files) {
+            if (files) {
+                report->missing = find_string_field(parse_top_level_object(text), "screenshot_missing");
+            } else if (!shot.empty()) {
                 report->missing = "this blazium_api library cannot send a picture";
             }
             report->finish(sent);
@@ -3515,7 +3535,9 @@ Result Client::report_bug(const CallInput& in, Host* host) {
 
     const bool signed_in = can_send_login() && !game_uid().empty();
     if (!signed_in && (game_uid().empty() || build.empty())) {
-        return fail("BAD_REQUEST", "call configure_analytics with app_id and build_id, or sign in, before report_bug");
+        return fail("BAD_REQUEST", login_allowed_
+            ? "call configure_analytics with app_id and build_id, or sign in, before report_bug"
+            : "call configure_analytics with app_id and build_id before report_bug");
     }
     std::string type;
     const std::string picture = shot.empty() ? "" : read_picture(shot, (signed_in ? 32 : 2) * 1024 * 1024, type, report->missing);
@@ -4864,6 +4886,9 @@ Result Client::call(const CallInput& in, Host* host) {
         }
         const Result native = call_native(in, native_ready_);
         if (in.table == "games" && in.name == "init") {
+            if (native.ok) {
+                native_user_dir(resolved_storage_dir());
+            }
             native_ready_ = native_ready_ || native.ok; // a second init is refused, but the first still holds
         } else if (in.table == "games" && in.name == "shutdown") {
             native_ready_ = false;

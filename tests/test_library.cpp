@@ -50,14 +50,38 @@ int main() {
         return client.call(in, nullptr);
     };
 
+    client.set_storage_dir("fixture/player");
     // The first init fails. The library must not be asked for a player then.
     blazium::Result result = call("games", "init", "{}");
     expect(!result.ok && result.message == "no game.blaze", "init gives the reason of the library");
     client.update(1000);
+    expect(std::string(last()).empty(), "no folder registration after failed init");
     expect(callbacks() == 0, "no callbacks before init");
     expect(call("games", "ownership", "{}").code == "not_initialized", "a call before init says so");
 
     expect(call("games", "init", "{}").ok, "init");
+    const char* bug = R"({"message":"stuck","build_id":"b1","screenshot_path":"elsewhere/game.jpg"})";
+#ifdef LEGACY_LIBRARY
+    expect(std::string(last()).empty(), "an older library does not register a folder");
+    result = call("games", "report_bug", bug);
+    expect(result.ok && std::string(last()) == "ReportBug|stuck" &&
+           result.data_json.find("cannot send a picture") != std::string::npos, "legacy report without a picture");
+#else
+    expect(std::string(last()) == "SetUserDir|fixture/player", "tell the launcher the storage folder after init");
+    result = call("games", "report_bug", bug);
+    const std::string first = last();
+    expect(!result.ok && first == "ReportInGameBug|stuck|b1|elsewhere/game.jpg", "full report call");
+    result = call("games", "report_bug", bug);
+    // The SDK uses the same build and message to retain its report id until delivery.
+    expect(result.ok && first == last(), "retry keeps the library's report identity inputs");
+    expect(result.data_json.find("\"screenshot_missing\":\"outside_user_dir\"") != std::string::npos,
+           "the launcher says why the picture was left out");
+    client.set_storage_dir("fixture/changed");
+    expect(std::string(last()) == "SetUserDir|fixture/changed", "register an updated storage folder");
+    result = call("games", "bug_report_result", "{}");
+    expect(result.ok && result.data_json.find("outside_user_dir") != std::string::npos &&
+           result.data_json.find("bug-1") != std::string::npos, "polling retains the reason and ticket");
+#endif
     client.update(1000);
     client.update(2000);
     expect(callbacks() == 2, "each frame runs the callbacks of the library");

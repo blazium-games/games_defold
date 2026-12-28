@@ -39,6 +39,24 @@ API int BlaziumAPI_InitFlat(char (*err)[1024]) {
     static int calls = 0;
     return calls++ == 0 ? 4 : 0;
 }
+#ifndef LEGACY_LIBRARY
+API const char* BlaziumAPI_SetUserDir(const char* path) { return note("SetUserDir", path); }
+API const char* BlaziumAPI_ReportInGameBug(const char* message, const char*, const char*, const char*,
+                                          const char*, const char* build, const char* picture) {
+    note("ReportInGameBug", message, build, picture);
+    static int attempts = 0;
+    if (++attempts == 1) {
+        return R"({"ok":false,"code":"NETWORK","error":"offline"})";
+    }
+    return R"({"ok":true,"bug_uid":"bug-1","screenshot_missing":"outside_user_dir"})";
+}
+#else
+API const char* BlaziumAPI_ReportBug(const char* message, const char*, const char*, const char*, const char*) {
+    note("ReportBug", message);
+    return R"({"ok":true,"bug_uid":"bug-old"})";
+}
+#endif
+
 API void BlaziumAPI_Shutdown() { note("Shutdown"); }
 API void BlaziumAPI_RunCallbacks() { ++g_callbacks; }
 API int BlaziumAPI_IBlaziumUser_BLoggedOn() { return g_logged_on ? 1 : 0; }
