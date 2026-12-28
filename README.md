@@ -146,6 +146,7 @@ end
 
 - `create_lobby`, `join_lobby` and `list_lobbies` return at once with an `id`. Ask for the answer in `update`. While the game enters a lobby, a second call of this kind gets `BUSY`.
 - `create_lobby` takes `lobby_type`, `name`, `max_players`, `password` and `tags`. `lobby_type` is the type that is set for your game, `relay` or `scripted`. The lobby server refuses every other text. `join_lobby` takes `lobby_id` and `password`.
+- Listen for `lobby.chat_rejected` when the server refuses a chat message. Its JSON contains `request_id`, `code` (CHAT_REJECTED) and `message`. Stay in the lobby. Sending succeeds before the server answers. The raw `lobby.message` still arrives, so show the refusal only once. Native connections track up to 256 unanswered chat IDs. Browser builds require a web SDK that emits this event.
 - The actions, such as `send_action` and `send_chat`, return the `request_id`. The answer of the server comes to the listener as `lobby.message` with the same number in `id`. Without a lobby they get `NO_LOBBY`.
 - `is_open`, `current_lobby_id` and `my_peer_id` say where the player is.
 - When the connection is lost, the listener gets `lobby.closed`. The extension does not join again by itself: call `join_lobby` with the `lobby` from the event.

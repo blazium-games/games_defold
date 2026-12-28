@@ -184,6 +184,7 @@ const char* kEvents[] = {
     "auth.changed",
     "lobby.credentials_invalidated",
     "lobby.message",
+    "lobby.chat_rejected",
     "lobby.closed",
     "wallet.updated",
     "focus.gained",
@@ -4221,6 +4222,8 @@ struct LobbyLink {
     std::string peer_id;
     int next_id = 1;
     std::vector<Waiting> waiting;
+    // Only ids, never chat text. A new connection starts with an empty list.
+    std::vector<std::string> chat_frames;
 };
 
 namespace {
@@ -4397,6 +4400,12 @@ Result Client::start_lobby(const CallInput& in) {
         const std::string frame = send_lobby(op, payload, now_ms);
         if (frame.empty()) {
             return fail("NETWORK", "the lobby connection could not send", true);
+        }
+        if (op == "chat_lobby") {
+            if (link_->chat_frames.size() >= 256) {
+                link_->chat_frames.erase(link_->chat_frames.begin());
+            }
+            link_->chat_frames.push_back(frame);
         }
         return ok_data("{\"request_id\":" + json_quote(frame) + ",\"lobby\":" + json_quote(link_->lobby_id) + "}");
     }
@@ -4650,6 +4659,18 @@ void Client::take_lobby_message(const std::string& text, int64_t now_ms) {
         link_->peer_id = find_string_field(payload, "user_id");
     }
     emit_later("lobby.message", text);
+    if (reply) {
+        auto& chats = link_->chat_frames;
+        const auto chat = std::find(chats.begin(), chats.end(), frame);
+        if (chat != chats.end()) {
+            chats.erase(chat);
+            if (!good && refused.code == "CHAT_REJECTED") {
+                emit_later("lobby.chat_rejected", "{\"request_id\":" + json_quote(frame) +
+                           ",\"code\":\"CHAT_REJECTED\",\"message\":" + json_quote(refused.message) + "}");
+            }
+            return;
+        }
+    }
     const auto found = std::find_if(link_->waiting.begin(), link_->waiting.end(), [&](const LobbyLink::Waiting& one) { return one.frame == frame; });
     if (!reply || found == link_->waiting.end()) {
         return;
