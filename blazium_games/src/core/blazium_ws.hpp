@@ -38,6 +38,8 @@ public:
     // The connection below ended.
     void lost();
     bool send(const std::string& text);
+    // Asks whether the server is still there. Any answer of it counts.
+    void ping();
     // Says goodbye. The owner sends the output and then closes the connection.
     void close(int code = 1000);
     bool next(SocketEvent& out);

@@ -130,6 +130,8 @@ void frames() {
         expect(socket.next(event) && event.text == "Gr\xc3\xbc\xc3\x9f" && !socket.next(event) && socket.open(), "one message");
         const ClientFrame pong = client_frame(socket.take_output());
         expect(pong.first == 0x8a && pong.data == "p", "a ping is answered");
+        socket.ping();
+        expect(client_frame(socket.take_output()).first == 0x89, "and we can ask too");
     }
     const struct {
         const char* name;

@@ -33,10 +33,10 @@ Projects moving from an engine with Blazium built in should switch to the offici
 | Analytics, bug reports | yes | yes | yes |
 | `blazium.sapi` | yes | yes | yes. Without `anonymous = true` it needs a session from `restore_session` |
 | Sign-in with `start_login` | the page signs the player in | yes | no, `not_supported` |
-| `create_lobby`, `join_lobby`, `leave_lobby` | no | yes, as far as your copy of the library has them | no, `library_not_loaded` |
-| `send_action`, `send_chat`, `set_ready`, `kick`, `start_game`, `get_lobby_data` | yes, the page sends them | **no, `not_supported`** | **no, `not_supported`** |
+| `create_lobby`, `join_lobby`, `leave_lobby` | no | yes | yes. The player needs a session from `restore_session` |
+| `send_action`, `send_chat`, `set_ready`, `kick`, `start_game`, `get_lobby_data` | yes, the page sends them | yes | yes |
 
-The lobby has no connection of its own on desktop and phones yet. A call that ends with `not_supported` sent nothing.
+A call that ends with `not_supported` sent nothing.
 
 The extension uses the public Defold SDK. CI tests Defold 1.14.2. Analytics and guest bug reports use game and build identifiers. Desktop launcher features use the optional `blazium_api64.dll` or `libblazium_api.so` when available. On HTML5, the Blazium play page provides `window.Blazium` and the token endpoint. Scoped tokens stay on the current HTTPS game page under `play.blazium.online` or the current Discord activity proxy. A standalone browser page cannot supply player account features without that host.
 
@@ -87,6 +87,47 @@ end)
 - `data` is JSON text. The listener runs in the update of the extension, never in the middle of another script.
 - In the browser, the play page sends events such as `auth.changed`, `focus.lost`, `net.offline` and `lobby.message`.
 - Up to version 1.1.3 `set_listener` answered `ok`, but the function was never called.
+
+### Lobby on desktop and phones
+
+```lua
+function init(self)
+    blazium.set_listener(function(self, event, data)
+        local message = json.decode(data)
+        if event == "lobby.message" then
+            print(message.op) -- what the server of the lobby says
+        elseif event == "lobby.closed" then
+            print("The lobby is gone: " .. message.reason) -- connection_lost or account_changed
+        end
+    end)
+    local started = json.decode(blazium.lobby.create_lobby({ lobby_type = "duel", max_players = 2 }))
+    self.lobby_call = started.ok and started.data.id
+end
+
+function update(self, dt)
+    if self.lobby_call then
+        local result = json.decode(blazium.lobby.result(self.lobby_call))
+        if not (result.ok and result.data.pending) then
+            self.lobby_call = nil -- each answer is given once
+            if result.ok then
+                blazium.lobby.send_action({ action_id = "move", params = { x = 1 } })
+            else
+                print(result.error.code .. " " .. result.error.message)
+            end
+        end
+    end
+end
+```
+
+- `create_lobby`, `join_lobby` and `list_lobbies` return at once with an `id`. Ask for the answer in `update`. While the game enters a lobby, a second call of this kind gets `BUSY`.
+- `create_lobby` takes `lobby_type`, `name`, `max_players`, `password` and `tags`. `join_lobby` takes `lobby_id` and `password`.
+- The actions, such as `send_action` and `send_chat`, return the `request_id`. The answer of the server comes to the listener as `lobby.message` with the same number in `id`. Without a lobby they get `NO_LOBBY`.
+- `is_open`, `current_lobby_id` and `my_peer_id` say where the player is.
+- When the connection is lost, the listener gets `lobby.closed`. The extension does not join again by itself: call `join_lobby` with the `lobby` from the event.
+- The player is in one lobby at a time. `leave_lobby` and the end of the game close the connection.
+- The lobby server gets a ticket for this one connection. The login of the player goes only to `api.blazium.online`.
+- The connection is encrypted. Defold checks who the server is only when your project sets `network.ssl_certificates` in `game.project`. This is true for every request of a Defold game.
+- Up to version 1.1.3 these calls sent nothing on desktop and phones.
 
 ## Scripted API
 

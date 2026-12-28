@@ -193,6 +193,12 @@ bool WebSocket::send(const std::string& text) {
     return true;
 }
 
+void WebSocket::ping() {
+    if (state_ == State::Open) {
+        frame(9, "");
+    }
+}
+
 void WebSocket::close(int code) {
     if (state_ == State::Open) {
         frame(8, {static_cast<char>(code >> 8 & 0xff), static_cast<char>(code & 0xff)});

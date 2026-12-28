@@ -1,0 +1,5 @@
+name: "main"
+embedded_instances {
+  id: "game"
+  data: "components { id: \"script\" component: \"/lobby/main.script\" }"
+}

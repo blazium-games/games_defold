@@ -4,23 +4,13 @@ A server on this computer answers in place of the service. api.blazium.online an
 point to 127.0.0.1 (/etc/hosts), so nothing reaches the service. Port 443 must be free and allowed.
 """
 
-import argparse
-import configparser
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
-import os
-from pathlib import Path
 import re
-import shutil
-import socket
-import ssl
-import subprocess
-from tempfile import TemporaryDirectory
-from threading import Lock, Thread
+from threading import Lock
 import time
 
-from build_consumer import dependency_url
-from package import ROOT
+from engine_game import arguments, play
 
 GAME = "11111111-1111-4111-8111-111111111111"
 lock = Lock()
@@ -88,7 +78,7 @@ def check(text):
     answers = {name: (int(frame), json.loads(answer)) for name, frame, answer in re.findall(r"TEST (\w+) frame (\d+) (\{.*\})", text)}
     data = {name: answer.get("data") for name, (_, answer) in answers.items()}
     errors = {name: answer.get("error") for name, (_, answer) in answers.items()}
-    assert "TEST lobby not_supported" in text and "TEST login not_supported" in text, text
+    assert "TEST lobby NO_LOBBY" in text and "TEST login not_supported" in text, text
     assert "The score arrived. Best score: 9000" in text, "the sample"
 
     tokens = [request for request in requests if request[1].endswith("/tokens")]
@@ -114,57 +104,8 @@ def check(text):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("bob", type=Path)
-    parser.add_argument("certificate", type=Path, help="PEM with key and certificate for the local server")
-    args = parser.parse_args()
-    for host in ("api.blazium.online", "sapi.blazium.online"):
-        if socket.gethostbyname(host) != "127.0.0.1":
-            raise SystemExit(f"Point {host} to 127.0.0.1 first")
-
-    with dependency_url() as url, TemporaryDirectory(prefix="blazium-sapi-") as tmp:
-        project = Path(tmp) / "project"
-        shutil.copytree(ROOT / "tests/sapi", project / "sapi")
-        (project / "example").mkdir()
-        shutil.copy(ROOT / "example/scripted_api.script", project / "example")
-        settings = configparser.ConfigParser()
-        settings.read_dict({
-            "project": {"title": "Scripted API test", "version": "1.0.0", "dependencies#0": url},
-            "bootstrap": {"main_collection": "/sapi/main.collectionc"},
-            "input": {"game_binding": "/blazium_games/bug_form/bug_form.input_bindingc"},
-        })
-        with (project / "game.project").open("w", encoding="utf-8") as output:
-            settings.write(output)
-        subprocess.run([
-            "java", "-jar", str(args.bob.resolve()), "--platform", "x86_64-linux", "--architectures", "x86_64-linux",
-            "--variant", "headless", "--build-server", "https://build.defold.com", "resolve", "build",
-        ], cwd=project, check=True)
-        engine = project / "build/x86_64-linux/dmengine"
-        engine.chmod(0o755)
-
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(args.certificate)
-        log = Path(tmp) / "log.txt"
-        with ThreadingHTTPServer(("127.0.0.1", 443), Service) as server, log.open("wb") as output:
-            server.daemon_threads = True
-            server.socket = context.wrap_socket(server.socket, server_side=True)
-            Thread(target=server.serve_forever, daemon=True).start()
-            game = subprocess.Popen([str(engine), "build/default/game.projectc"], cwd=project, stdout=output, stderr=subprocess.STDOUT,
-                                    env={**os.environ, "BLAZIUM_STORAGE_DIR": tmp})
-            end = time.time() + 90
-            while time.time() < end and game.poll() is None and "TEST end" not in log.read_text(errors="replace"):
-                time.sleep(0.2)
-            time.sleep(1)
-            running = game.poll() is None
-            game.kill()
-            game.wait(10)
-            server.shutdown()
-        text = log.read_text(errors="replace")
-        print(text)
-        if not running or "TEST end" not in text or "ERROR:SCRIPT" in text:
-            raise SystemExit("The game did not get all answers")
-        check(text)
-        print("Scripted API ok")
+    check(play(arguments(__doc__), "Scripted API test", Service, ("api.blazium.online", "sapi.blazium.online"), "sapi", ["scripted_api.script"]))
+    print("Scripted API ok")
 
 
 if __name__ == "__main__":

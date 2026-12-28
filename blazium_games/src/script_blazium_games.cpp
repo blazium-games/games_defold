@@ -11,6 +11,7 @@
 
 #include "blazium_bind.h"
 #include "blazium_picture.h"
+#include "blazium_socket.h"
 
 #include <dmsdk/dlib/http.h>
 #include <dmsdk/extension/extension.hpp>
@@ -89,6 +90,7 @@ static dmExtension::Result Initialize(dmExtension::Params* params) {
             return StartHttp(service, request, std::move(done));
         });
     }
+    g_Client.set_lobby_socket(BlaziumGames_LobbySocket());
 #ifdef DM_DEBUG
     g_Client.set_debug_engine(true);
 #else
@@ -116,6 +118,8 @@ static dmExtension::Result Update(dmExtension::Params*) {
 static dmExtension::Result Finalize(dmExtension::Params*) {
     g_Client.set_http(blazium::HttpStart());
     g_Client.close();
+    g_Client.set_lobby_socket(0);
+    BlaziumGames_StopLobbySocket();
     BlaziumGames_WatchPicture(0);
     BlaziumGames_SetRuntime(0, 0, false);
     return dmExtension::RESULT_OK;
