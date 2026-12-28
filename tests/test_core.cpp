@@ -87,6 +87,22 @@ int main() {
     expect(sends == 3, "sapi uses three attempts");
     const blazium::SapiAttempt stop = blazium::sapi_attempt(400, 0, 3);
     expect(!stop.retry, "client errors are not retried");
+    const int answers[][3] = {{503, 0, 4}, {504, 503, 4}, {504, 0, 1}, {504, 504, 1}, {500, 0, 1}, {502, 0, 1}};
+    for (const auto& answer : answers) {
+        std::vector<std::string> keys;
+        blazium::Client refused([&](const blazium::HttpRequest& request) {
+            keys.push_back(request.idempotency_key);
+            blazium::HttpResponse response;
+            response.status = answer[0];
+            response.original_status = answer[1];
+            return response;
+        });
+        expect(!refused.call(sapi, nullptr).ok, "a refused sapi call fails");
+        expect(static_cast<int>(keys.size()) == answer[2], "only a 503, also as a replaced 504, is sent again");
+        for (const std::string& key : keys) {
+            expect(key == keys.front(), "every try has the same key");
+        }
+    }
 
     std::string sent;
     blazium::LobbySession session([&](const std::string& frame) { sent = frame; });

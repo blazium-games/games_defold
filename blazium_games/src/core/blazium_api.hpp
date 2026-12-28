@@ -61,6 +61,8 @@ struct HttpResponse {
     int status = 0;
     std::string body;
     int retry_after_seconds = 0;
+    // The status of the service when our host replaced its answer (x-do-orig-status). 0 otherwise.
+    int original_status = 0;
 };
 
 struct HttpRequest {
@@ -111,7 +113,9 @@ struct SapiAttempt {
     int delay_ms = 0;
 };
 
-SapiAttempt sapi_attempt(int status, int attempt, int max_retries);
+// Our host sends a 504 in place of the service's 503 and names the 503 in a header. Any other answer of 500 or
+// higher can come after the script changed something, so it is not sent again.
+SapiAttempt sapi_attempt(int status, int attempt, int max_retries, int original_status = 0);
 std::string new_idempotency_key();
 std::string new_random_hex32();
 

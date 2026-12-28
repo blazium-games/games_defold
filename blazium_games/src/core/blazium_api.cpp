@@ -811,9 +811,9 @@ void TokenCache::forget() {
     ++generation_;
 }
 
-SapiAttempt sapi_attempt(int status, int attempt, int max_retries) {
+SapiAttempt sapi_attempt(int status, int attempt, int max_retries, int original_status) {
     SapiAttempt out;
-    const bool retryable = status == 429 || status == 500 || status == 502 || status == 503 || status == 0;
+    const bool retryable = status == 429 || status == 503 || (status == 504 && original_status == 503) || status == 0;
     out.retry = retryable && attempt < max_retries;
     out.send = attempt == 0 || out.retry;
     out.delay_ms = out.retry ? (200 * (1 << attempt)) : 0;
@@ -3647,7 +3647,7 @@ Result Client::call(const CallInput& in, Host* host) {
             for (int attempt = 0; attempt < 4; ++attempt) {
                 request.attempt = attempt;
                 response = send_(request);
-                const SapiAttempt decision = sapi_attempt(response.status, attempt, 3);
+                const SapiAttempt decision = sapi_attempt(response.status, attempt, 3, response.original_status);
                 if (response.status >= 200 && response.status < 300) {
                     return ok_data(response.body.empty() ? "{}" : response.body);
                 }
