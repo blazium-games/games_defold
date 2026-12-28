@@ -91,6 +91,9 @@ class Service(BaseHTTPRequestHandler):
         op, payload = message["op"], message["payload"]
         if op == "auth":
             self.say({"id": message["id"], "ok": True, "payload": {"op": "authorized", "user_id": "peer-1"}})
+        elif op == "create_lobby" and payload["lobby_type"] not in ("relay", "scripted"):
+            # As the lobby server does: a game cannot make up a type.
+            self.say({"id": message["id"], "ok": False, "err": {"code": "INVALID_PAYLOAD", "msg": "lobby_type is not accepted from the client"}})
         elif op in ("create_lobby", "join_lobby"):
             self.say({"id": message["id"], "ok": True, "payload": {"lobby_id": payload.get("lobby_id", f"L{number}"), "peers": ["peer-1"]}})
         elif op == "list_lobbies":
@@ -129,7 +132,7 @@ def check(text):
     assert len(connections) == 4, connections
     first, second, refused, last = connections
     assert first[0]["op"] == "auth" and first[0]["payload"]["ticket"] == "ticket-2", first[0]
-    assert first[1]["op"] == "create_lobby" and first[1]["payload"]["lobby_type"] == "duel" and first[1]["payload"]["tags"] == {"mode": "fast"}, first[1]
+    assert first[1]["op"] == "create_lobby" and first[1]["payload"]["lobby_type"] == "relay" and first[1]["payload"]["tags"] == {"mode": "fast"}, first[1]
     assert [part if isinstance(part, str) else part["op"] for part in first[2:]] == ["game_action", "pong there?", "leave_lobby", "goodbye 1000"], first
     assert first[2]["payload"]["params"]["text"] == "y" * 70_000, "a long text to the server"
     assert second[1]["op"] == "join_lobby" and second[1]["payload"] == {"game_uid": GAME, "lobby_id": "L5", "password": "pw"}, second

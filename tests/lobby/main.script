@@ -3,10 +3,10 @@ local game = "11111111-1111-4111-8111-111111111111"
 
 -- One step after the other. Each starts a call and names its answer.
 local steps = {
-    { name = "created", call = function() return blazium.lobby.create_lobby({ lobby_type = "duel", tags = { mode = "fast" } }) end },
+    { name = "created", call = function() return blazium.lobby.create_lobby({ lobby_type = "relay", tags = { mode = "fast" } }) end },
     { name = "joined", call = function() return blazium.lobby.join_lobby({ lobby_id = "L5", password = "pw" }) end },
     { name = "refused", call = function() return blazium.lobby.join_lobby({ lobby_id = "L6" }) end },
-    { name = "again", call = function() return blazium.lobby.create_lobby({ lobby_type = "duel" }) end },
+    { name = "again", call = function() return blazium.lobby.create_lobby({ lobby_type = "relay" }) end },
 }
 
 local function start(self)
