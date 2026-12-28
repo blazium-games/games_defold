@@ -1,4 +1,4 @@
-"""Build a small game with this extension and run it on Linux without a screen, next to a local server.
+"""Build a small game with this extension and run it on Linux or Windows without a screen, next to a local server.
 
 The server answers in place of the service: the named hosts must point to 127.0.0.1 (/etc/hosts), so nothing
 reaches the service. Port 443 must be free and allowed.
@@ -29,7 +29,7 @@ def arguments(description):
     return parser.parse_args()
 
 
-def play(args, title, service, hosts, folder, samples=(), quits=False):
+def play(args, title, service, hosts, folder, samples=(), quits=False, extra_run=None, on_hello=None):
     """Runs tests/<folder> until it prints "TEST end" and gives back what it printed. With quits, it ends itself.
 
     The game checks the certificate of the server, as the README asks for.
@@ -56,19 +56,21 @@ def play(args, title, service, hosts, folder, samples=(), quits=False):
             settings["network"] = {"ssl_certificates": "/local.pem"}
             own = args.certificate.read_text()
             # Defold reads one byte more than the file has, and needs a zero there. Large files get zeroed memory.
-            (project / "local.pem").write_text(own[own.index("-----BEGIN CERTIFICATE"):] + "\n" * 300_000)
+            (project / "local.pem").write_text(own[own.index("-----BEGIN CERTIFICATE"):] + "\n" * 3_000_000)
         with (project / "game.project").open("w", encoding="utf-8") as output:
             settings.write(output)
+        target = "x86_64-win32" if os.name == "nt" else "x86_64-linux"
         subprocess.run([
-            "java", "-jar", str(args.bob.resolve()), "--platform", "x86_64-linux", "--architectures", "x86_64-linux",
+            "java", "-jar", str(args.bob.resolve()), "--platform", target, "--architectures", target,
             "--variant", "headless", "--build-server", "https://build.defold.com", "resolve", "build",
         ], cwd=project, check=True)
-        engine = project / "build/x86_64-linux/dmengine"
+        engine = project / "build" / target / ("dmengine.exe" if os.name == "nt" else "dmengine")
         engine.chmod(0o755)
         shutil.copy(next(project.glob("build/**/ssl_keys.pem")), engine.parent)  # where a bundle has it
 
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(args.certificate)
+        context.sni_callback = on_hello
         log = Path(tmp) / "log.txt"
         with ThreadingHTTPServer(("127.0.0.1", 443), service) as server, log.open("wb") as output:
             server.daemon_threads = True
@@ -89,6 +91,8 @@ def play(args, title, service, hosts, folder, samples=(), quits=False):
             if code is None:
                 game.kill()
                 game.wait(10)
+            if extra_run and code == 0:
+                extra_run(engine, project, context, tmp, log.read_text(errors="replace"))
             server.shutdown()
         text = log.read_text(errors="replace")
         print(text)

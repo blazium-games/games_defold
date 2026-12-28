@@ -1,6 +1,6 @@
 [project]
 title = Blazium Games
-version = 1.2.0
+version = 1.2.1
 
 [library]
 include_dirs = blazium_games

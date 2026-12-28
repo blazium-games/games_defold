@@ -158,10 +158,21 @@ jobs:
           python3 tools/test_sapi.py "$RUNNER_TEMP/bob.jar" "$RUNNER_TEMP/both.pem"
 
   lobby:
-    name: Lobby in a real engine
+    name: Lobby in a real engine / ${{ matrix.os }}
     needs: package
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Both, because the end of a connection is written differently for Windows.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: 1
+      MSYS_NO_PATHCONV: 1
     steps:
       - uses: actions/checkout@v4
         with:
@@ -176,16 +187,22 @@ jobs:
           java-version: "25"
       - name: Get official Defold 1.14.2
         run: |
-          curl --fail --location --retry 3 https://github.com/defold/defold/releases/download/1.14.2/bob.jar -o "$RUNNER_TEMP/bob.jar"
-          echo "360254ced485cd1ed35c56143acefc3954ee3753745e110699643c9fc9cdf7c9  $RUNNER_TEMP/bob.jar" | sha256sum -c -
+          TEMP_FOLDER="${RUNNER_TEMP//\\//}"
+          echo "TEMP_FOLDER=$TEMP_FOLDER" >> "$GITHUB_ENV"
+          curl --fail --location --retry 3 https://github.com/defold/defold/releases/download/1.14.2/bob.jar -o "$TEMP_FOLDER/bob.jar"
+          echo "360254ced485cd1ed35c56143acefc3954ee3753745e110699643c9fc9cdf7c9  $TEMP_FOLDER/bob.jar" | sha256sum -c -
       - name: Use a lobby on a local server from a game
         run: |
-          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=lobby.blazium.online -addext "subjectAltName=DNS:api.blazium.online,DNS:lobby.blazium.online" -keyout "$RUNNER_TEMP/key.pem" -out "$RUNNER_TEMP/cert.pem"
-          cat "$RUNNER_TEMP/key.pem" "$RUNNER_TEMP/cert.pem" > "$RUNNER_TEMP/both.pem"
-          echo "127.0.0.1 api.blazium.online lobby.blazium.online" | sudo tee -a /etc/hosts
-          sudo sysctl net.ipv4.ip_unprivileged_port_start=443
-          python3 tools/test_lobby.py "$RUNNER_TEMP/bob.jar" "$RUNNER_TEMP/both.pem"
-          python3 tools/test_lobby.py "$RUNNER_TEMP/bob.jar" "$RUNNER_TEMP/both.pem" --strangers
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=lobby.blazium.online -addext "subjectAltName=DNS:api.blazium.online,DNS:lobby.blazium.online" -keyout "$TEMP_FOLDER/key.pem" -out "$TEMP_FOLDER/cert.pem"
+          cat "$TEMP_FOLDER/key.pem" "$TEMP_FOLDER/cert.pem" > "$TEMP_FOLDER/both.pem"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            echo "127.0.0.1 api.blazium.online lobby.blazium.online" >> /c/Windows/System32/drivers/etc/hosts
+          else
+            echo "127.0.0.1 api.blazium.online lobby.blazium.online" | sudo tee -a /etc/hosts
+            sudo sysctl net.ipv4.ip_unprivileged_port_start=443
+          fi
+          python tools/test_lobby.py "$TEMP_FOLDER/bob.jar" "$TEMP_FOLDER/both.pem"
+          python tools/test_lobby.py "$TEMP_FOLDER/bob.jar" "$TEMP_FOLDER/both.pem" --strangers
 
   release:
     needs: [core, package, consumer, form, scripted-api, lobby]

@@ -1,4 +1,4 @@
-"""Create, use and lose a lobby from a real engine on Linux, without a screen.
+"""Create, use and lose a lobby from a real engine on Linux or Windows, without a screen.
 
 A server on this computer answers in place of the service. api.blazium.online and lobby.blazium.online must
 point to 127.0.0.1 (/etc/hosts), so nothing reaches the service. Port 443 must be free and allowed.
@@ -10,7 +10,9 @@ from http.server import BaseHTTPRequestHandler
 import json
 import re
 import struct
-from threading import Lock
+import os
+import subprocess
+from threading import Event, Lock
 import time
 
 from engine_game import arguments, play
@@ -147,15 +149,56 @@ def check(text):
     assert [line for line in heard if line.startswith("closed")] == ["closed connection_lost L5"], heard
 
 
+def slow_network(sock, name, ctx):
+    """The first connection to the lobby waits three seconds for the first answer, as on a slow phone network."""
+    if name == "lobby.blazium.online" and not connections:
+        time.sleep(3)
+
+
 def check_strangers(text):
     assert re.search(r'TEST created frames \d+ \{.*"code":"NETWORK"', text), text
     assert not requests and not connections, "the login went to a server that nobody knows"
 
 
+def check_silent_lobby(engine, project, context, tmp, first_run):
+    check(first_run)  # before the second game adds its own login and ticket requests
+    # Let the API answer normally. When the lobby client connects, withhold the
+    # server's first TLS response until the game has finished shutting down.
+    accepted, release = Event(), Event()
+
+    def pause_lobby(sock, name, ctx):
+        if name == "lobby.blazium.online":
+            (project / "lobby-accepted").touch()
+            accepted.set()
+            release.wait(10)
+
+    (project / "silent-lobby").touch()
+    context.sni_callback = pause_lobby
+    with subprocess.Popen([str(engine), "build/default/game.projectc"],
+                          cwd=project, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          env={**os.environ, "BLAZIUM_STORAGE_DIR": tmp}) as game:
+        try:
+            assert accepted.wait(15), "the game did not reach the silent lobby"
+            start = time.monotonic()
+            output, _ = game.communicate(timeout=2)
+            elapsed = time.monotonic() - start
+            assert game.returncode == 0 and b"TEST exit during handshake" in output and b"ERROR:SCRIPT" not in output, output
+            # The game waited for the thread, and the thread did not wait for its ten seconds.
+            assert b"SSLSocket mbedtls_ssl_handshake" in output and b"SSL handshake timeout" not in output, output
+            print(f"Silent lobby shutdown in {elapsed:.3f}s")
+        finally:
+            if game.poll() is None:
+                game.kill()
+            release.set()
+            context.sni_callback = None
+
+
 def main():
     args = arguments(__doc__)
-    text = play(args, "Lobby test", Service, ("api.blazium.online", "lobby.blazium.online"), "lobby", quits=True)
-    (check_strangers if args.strangers else check)(text)
+    text = play(args, "Lobby test", Service, ("api.blazium.online", "lobby.blazium.online"), "lobby", quits=True,
+                extra_run=None if args.strangers else check_silent_lobby, on_hello=None if args.strangers else slow_network)
+    if args.strangers:
+        check_strangers(text)
     print("Lobby ok")
 
 

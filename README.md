@@ -262,9 +262,10 @@ end
 ```
 
 - The call returns at once. `bug_report_result` answers with `state` (`none`, `sending`, `sent` or `failed`), `pending`, `report_id`, `bug_uid` when it was sent, and `code`, `message` and `retryable` when it was not.
-- `screenshot_missing` says why the picture was left out. It is empty when nothing was left out. The report itself is still sent.
-- To send a failed report again, call `report_bug` with the same values and its `report_id`. The service then keeps one ticket. The launcher does not take a `report_id` yet.
-- The launcher's library is used when `init` succeeded. Without it the report goes to the service: for the signed-in player, or for a guest with the `app_id` and `build_id` from `configure_analytics`. `restore_session` takes `game_uid` when `configure_analytics` was not called.
+- `screenshot_missing` says why the picture was left out. It is empty when nothing was left out. The report itself is still sent. With Launcher 0.2.71 or newer, keep the picture in the game's storage folder or the temporary folder. The extension registers its storage folder after a successful `init` when the library supports it.
+- To send a failed report again, call `report_bug` with the same values and its `report_id`. The service then keeps one ticket. When using the launcher, Games SDK 2.4.11 and newer automatically reuse a report ID for the same build and message until delivery. Launcher 0.2.71 and newer use that ID to prevent duplicate tickets. Older versions may create a second ticket.
+- If `init` succeeded, the game uses the launcher's library. Otherwise it sends the report directly to the service. Guest reports need `app_id` and `build_id` from `configure_analytics`.
+- On [macOS and iOS](#macos-and-ios), the login stays on the device by default. Direct reports go as guest reports even when the player is signed in. On platforms that send the login, signed-in players can report with their account. Pass `game_uid` to `restore_session` if you did not call `configure_analytics`.
 - A picture may be 32 MiB for a signed-in player and 2 MiB for a guest or in the browser.
 - If the player agreed to usage events and a play session runs, the report names that session. You can then see its events next to the ticket. Without that yes, and in a report that was saved for later, there is no session.
 
@@ -288,7 +289,7 @@ msg.post("/bug_form#form", "open_bug_form", {
 })
 ```
 
-- Call `configure_analytics` first, or sign the player in, as for `report_bug`.
+- Call `configure_analytics` with `app_id` and `build_id` before opening the form. You can sign the player in instead on platforms that send the login. On [macOS and iOS](#macos-and-ios), both IDs are required by default, even for signed-in players.
 - The form takes a picture of the game before it opens, and shows it. **The picture and the technical details are off until the player ticks them, and nothing is sent before the player presses Send.**
 - The technical details are the time, the engine, the operating system and its version, the window size, the language, and the `details` and `log` that you give. The form sends both as they are: it removes nothing. So give only lines that your game wrote itself, and leave out names of players and computers, user folders, email and network addresses, IDs, the graphics card, web addresses with a token, and passwords.
 - When you give `details`, the checkbox also names "a note from the game" (the texts `details_note` and `details_log_note`).

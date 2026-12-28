@@ -44,11 +44,25 @@ function init(self)
     assert(json.decode(blazium.lobby.send_action({ action_id = "move" })).error.code == "NO_LOBBY")
     blazium.games.restore_session({ token = "login-1", game_uid = game })
     blazium.set_listener(heard)
+    local silent = io.open("silent-lobby", "r")
+    if silent then
+        silent:close()
+        self.silent = true
+    end
     self.step = 0
     start(self)
 end
 
 function update(self, dt)
+    if self.silent then
+        local accepted = io.open("lobby-accepted", "r")
+        if accepted then
+            accepted:close()
+            print("TEST exit during handshake")
+            sys.exit(0)
+        end
+        return
+    end
     self.frames = self.frames + 1
     if self.quit then
         self.quit = self.quit - 1

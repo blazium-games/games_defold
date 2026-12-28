@@ -865,6 +865,17 @@ int main() {
         expect(has(bugs.call(games("bug_report_result", "{}"), nullptr).data_json, "\"state\":\"none\""), "no report yet");
         blazium::Result result = bugs.call(games("report_bug", "{\"message\":\"stuck\"}"), nullptr);
         expect(!result.ok && result.code == "BAD_REQUEST" && sent.empty(), "a report needs the app id and build id");
+        // The Apple defaults keep the login on this device. Only suggest sign-in where it can help.
+        for (const bool allowed : { false, true }) {
+            bugs.set_login_allowed(allowed);
+            for (const char* method : { "report_bug", "save_bug_report" }) {
+                const auto missing = bugs.call(games(method, "{\"message\":\"stuck\"}"), nullptr);
+                expect(!missing.ok && missing.code == "BAD_REQUEST" && sent.empty(), "missing report setup stays local");
+                expect(has(missing.message, "configure_analytics with app_id and build_id") && has(missing.message, method),
+                       "the error identifies the call and required IDs");
+                expect(has(missing.message, "or sign in") == allowed, "sign-in advice follows the login setting");
+            }
+        }
         bugs.call(games("configure_analytics", "{\"app_id\":\"" + app + "\",\"build_id\":\"build-7\",\"app_version\":\"1.2\"}"), nullptr);
         expect(!bugs.call(games("report_bug", "{\"message\":\" \"}"), nullptr).ok, "a report needs a message");
 

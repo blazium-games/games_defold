@@ -11,7 +11,6 @@
 
 #include "blazium_socket.h"
 
-#include <dmsdk/dlib/connection_pool.h>
 #include <dmsdk/dlib/socket.h>
 #include <dmsdk/dlib/sslsocket.h>
 #include <dmsdk/dlib/thread.h>
@@ -29,7 +28,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-const int kDialMicroseconds = 10 * 1000 * 1000;
+const int64_t kDialMicroseconds = 10 * 1000 * 1000; // for a slow phone network. The end of the game cuts it short
 const int kReadMicroseconds = 10 * 1000; // a message of the game waits for this at most
 // Messages that the game did not take yet. With more, the thread stops reading.
 const size_t kMaxWaiting = 1024;
@@ -47,17 +46,107 @@ struct Connection {
     std::atomic<bool> stop{false};
     std::atomic<bool> done{false};
     int cancel = 0; // read by Defold while it looks up the address
+    std::mutex wire_lock; // for the next two
+    dmSocket::Socket wire = dmSocket::INVALID_SOCKET_HANDLE; // while the thread may wait in it
+    bool talking = false; // after the handshake
     dmThread::Thread thread = 0;
 };
 
-bool SendAll(dmSSLSocket::Socket socket, const std::string& bytes) {
+// Ends a wait of the thread in its socket. Defold has no call to cancel a handshake. Only for the end of the game:
+// after the close on Windows, a new connection could get the number that the thread still uses.
+void Interrupt(Connection& connection, bool also_talking) {
+    std::lock_guard<std::mutex> hold(connection.wire_lock);
+    if (connection.wire == dmSocket::INVALID_SOCKET_HANDLE || (connection.talking && !also_talking)) {
+        return;
+    }
+#if defined(_WIN32)
+    // On Windows a shutdown does not wake the thread, only a close does. On the others it is the other way round.
+    dmSocket::Delete(connection.wire);
+    connection.wire = dmSocket::INVALID_SOCKET_HANDLE;
+#else
+    dmSocket::Shutdown(connection.wire, dmSocket::SHUTDOWNTYPE_READWRITE);
+#endif
+}
+
+void CloseWire(Connection& connection) {
+    std::lock_guard<std::mutex> hold(connection.wire_lock);
+    if (connection.wire != dmSocket::INVALID_SOCKET_HANDLE) {
+        dmSocket::Shutdown(connection.wire, dmSocket::SHUTDOWNTYPE_READWRITE); // the goodbye still goes out
+        dmSocket::Delete(connection.wire);
+        connection.wire = dmSocket::INVALID_SOCKET_HANDLE;
+    }
+    connection.talking = false;
+}
+
+// Connects without a wait that nobody can end: Defold's own Dial has one.
+// connect_end: until then a server must take the connection. reached: one did, so another address does not help.
+dmSSLSocket::Socket Dial(Connection& connection, bool ipv4, Clock::time_point connect_end, Clock::time_point end, bool& reached) {
+    const auto left = [](Clock::time_point until) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(until - Clock::now()).count();
+    };
+    dmSocket::Address address;
+    const int64_t look_up = left(connect_end);
+    if (connection.stop || look_up <= 0 ||
+        dmSocket::GetHostByNameT(connection.host.c_str(), &address, static_cast<uint64_t>(look_up), &connection.cancel, ipv4, !ipv4) != dmSocket::RESULT_OK) {
+        return dmSSLSocket::INVALID_SOCKET_HANDLE;
+    }
+    dmSocket::Socket wire = dmSocket::INVALID_SOCKET_HANDLE;
+    if (dmSocket::New(address.m_family, dmSocket::TYPE_STREAM, dmSocket::PROTOCOL_TCP, &wire) != dmSocket::RESULT_OK) {
+        return dmSSLSocket::INVALID_SOCKET_HANDLE;
+    }
+    bool connected = false;
+    if (dmSocket::SetBlocking(wire, false) == dmSocket::RESULT_OK && dmSocket::Connect(wire, address, 443) == dmSocket::RESULT_OK) {
+        while (!connected && !connection.stop && left(connect_end) > 0) {
+            dmSocket::Selector selector;
+            dmSocket::SelectorSet(&selector, dmSocket::SELECTOR_KIND_WRITE, wire);
+            const dmSocket::Result result = dmSocket::Select(&selector, 20 * 1000);
+            if (result != dmSocket::RESULT_OK && result != dmSocket::RESULT_WOULDBLOCK && result != dmSocket::RESULT_INTR) {
+                break;
+            }
+            if (result == dmSocket::RESULT_OK && dmSocket::SelectorIsSet(&selector, dmSocket::SELECTOR_KIND_EXCEPT, wire)) {
+                break; // refused
+            }
+            connected = result == dmSocket::RESULT_OK;
+        }
+    }
+    connected = connected && dmSocket::SetBlocking(wire, true) == dmSocket::RESULT_OK;
+    const int64_t rest = left(end);
+    {
+        std::lock_guard<std::mutex> hold(connection.wire_lock);
+        if (!connected || connection.stop || rest <= 0) { // stop is set before Interrupt looks here
+            dmSocket::Delete(wire);
+            return dmSSLSocket::INVALID_SOCKET_HANDLE;
+        }
+        connection.wire = wire;
+    }
+    reached = true;
+    dmSSLSocket::Socket socket = dmSSLSocket::INVALID_SOCKET_HANDLE;
+    const bool ready = dmSSLSocket::New(wire, connection.host.c_str(), static_cast<uint64_t>(rest), &socket) == dmSSLSocket::RESULT_OK;
+    {
+        std::lock_guard<std::mutex> hold(connection.wire_lock);
+        if (ready && !connection.stop && connection.wire != dmSocket::INVALID_SOCKET_HANDLE) {
+            connection.talking = true;
+            return socket;
+        }
+    }
+    if (ready) {
+        dmSSLSocket::Delete(socket);
+    }
+    CloseWire(connection);
+    return dmSSLSocket::INVALID_SOCKET_HANDLE;
+}
+
+bool SendAll(dmSSLSocket::Socket socket, const std::string& bytes, const Connection& connection) {
     const Clock::time_point end = Clock::now() + std::chrono::seconds(10);
     size_t at = 0;
     while (at < bytes.size()) {
         int sent = 0;
         const int size = static_cast<int>(bytes.size() - at < 16384 ? bytes.size() - at : 16384);
         const dmSocket::Result result = dmSSLSocket::Send(socket, bytes.data() + at, size, &sent);
-        if (result == dmSocket::RESULT_OK) {
+        if (connection.stop && (result != dmSocket::RESULT_OK || sent != size)) {
+            return false;
+        }
+        if (result == dmSocket::RESULT_OK && sent > 0) {
             at += static_cast<size_t>(sent);
         } else if ((result != dmSocket::RESULT_TRY_AGAIN && result != dmSocket::RESULT_WOULDBLOCK) || Clock::now() > end) {
             return false;
@@ -107,7 +196,7 @@ void Talk(Connection& connection, dmSSLSocket::Socket socket, blazium::WebSocket
             web.lost(); // a phone can lose its network without any sign
         }
         const std::string bytes = web.take_output();
-        if (!bytes.empty() && !SendAll(socket, bytes)) {
+        if (!bytes.empty() && !SendAll(socket, bytes, connection)) {
             web.lost();
         }
         if (web.finished()) {
@@ -126,7 +215,7 @@ void Talk(Connection& connection, dmSSLSocket::Socket socket, blazium::WebSocket
             waiting_for_pong = false;
             web.feed(buffer.data(), static_cast<size_t>(size));
             const std::string answer = web.take_output(); // a pong or a goodbye, also when this was the end
-            if (!answer.empty() && !SendAll(socket, answer)) {
+            if (!answer.empty() && !SendAll(socket, answer, connection)) {
                 web.lost();
             }
         } else if (result == dmSocket::RESULT_WOULDBLOCK || result == dmSocket::RESULT_TRY_AGAIN) {
@@ -142,21 +231,23 @@ void Work(void* context) {
     std::unique_ptr<std::shared_ptr<Connection>> mine(static_cast<std::shared_ptr<Connection>*>(context));
     Connection& connection = **mine;
     blazium::WebSocket web(connection.host, connection.path);
-    dmConnectionPool::Params params;
-    params.m_MaxConnections = 1;
-    params.m_MaxKeepAlive = 0;
-    dmConnectionPool::HPool pool = 0;
-    if (dmConnectionPool::New(&params, &pool) == dmConnectionPool::RESULT_OK) {
-        dmConnectionPool::HConnection handle = 0;
-        dmSocket::Result reason = dmSocket::RESULT_OK;
-        if (dmConnectionPool::Dial(pool, connection.host.c_str(), 443, true, kDialMicroseconds, &connection.cancel, &handle, &reason) == dmConnectionPool::RESULT_OK) {
-            dmSSLSocket::Socket socket = dmConnectionPool::GetSSLSocket(pool, handle);
-            dmSocket::SetNoDelay(dmConnectionPool::GetSocket(pool, handle), true);
-            dmSSLSocket::SetReceiveTimeout(socket, kReadMicroseconds);
-            Talk(connection, socket, web);
-            dmConnectionPool::Close(pool, handle);
+    const Clock::time_point end = Clock::now() + std::chrono::microseconds(kDialMicroseconds);
+    bool reached = false;
+    dmSSLSocket::Socket socket = Dial(connection, true, end - std::chrono::microseconds(kDialMicroseconds / 2), end, reached);
+    if (!reached) {
+        socket = Dial(connection, false, end, end, reached); // some phone networks have only IPv6
+    }
+    if (socket != dmSSLSocket::INVALID_SOCKET_HANDLE) {
+        {
+            std::lock_guard<std::mutex> hold(connection.wire_lock);
+            if (connection.wire != dmSocket::INVALID_SOCKET_HANDLE) {
+                dmSocket::SetNoDelay(connection.wire, true);
+            }
         }
-        dmConnectionPool::Delete(pool);
+        dmSSLSocket::SetReceiveTimeout(socket, kReadMicroseconds);
+        Talk(connection, socket, web);
+        dmSSLSocket::Delete(socket);
+        CloseWire(connection);
     }
     web.lost(); // nothing when it ended already
     connection.open = false;
@@ -221,21 +312,25 @@ public:
         }
     }
 
-    // Takes back the threads that ended. At the end of the game it gives the others a second.
+    // Ordinary closes stay asynchronous. At shutdown all workers must finish before Defold
+    // tears down the network services that they use. They get a second to say goodbye.
     void clean(bool last) {
         const Clock::time_point end = Clock::now() + std::chrono::seconds(1);
+        for (size_t i = 0; last && i < old_.size(); ++i) {
+            Interrupt(*old_[i], false); // a handshake has nobody to say goodbye to
+        }
         for (size_t i = 0; i < old_.size();) {
-            while (last && !old_[i]->done && Clock::now() < end) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            }
-            if (old_[i]->done) {
-                dmThread::Join(old_[i]->thread);
-            } else if (last) {
-                dmThread::Detach(old_[i]->thread);
-            } else {
+            if (!last && !old_[i]->done) {
                 ++i;
                 continue;
             }
+            while (!old_[i]->done && Clock::now() < end) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            if (!old_[i]->done) {
+                Interrupt(*old_[i], true);
+            }
+            dmThread::Join(old_[i]->thread);
             old_.erase(old_.begin() + static_cast<std::ptrdiff_t>(i));
         }
     }
