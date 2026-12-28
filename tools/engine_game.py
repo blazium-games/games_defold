@@ -29,7 +29,7 @@ def arguments(description):
     return parser.parse_args()
 
 
-def play(args, title, service, hosts, folder, samples=(), quits=False, extra_run=None):
+def play(args, title, service, hosts, folder, samples=(), quits=False, extra_run=None, on_hello=None):
     """Runs tests/<folder> until it prints "TEST end" and gives back what it printed. With quits, it ends itself.
 
     The game checks the certificate of the server, as the README asks for.
@@ -69,6 +69,7 @@ def play(args, title, service, hosts, folder, samples=(), quits=False, extra_run
 
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(args.certificate)
+        context.sni_callback = on_hello
         log = Path(tmp) / "log.txt"
         with ThreadingHTTPServer(("127.0.0.1", 443), service) as server, log.open("wb") as output:
             server.daemon_threads = True
