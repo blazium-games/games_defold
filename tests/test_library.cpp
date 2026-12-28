@@ -92,7 +92,7 @@ int main() {
         {"games", "server_set_stat", "{\"server_key\":\"k\",\"user_uid\":\"u\",\"slug\":\"s\",\"value\":3}", "ServerSetStat|k|u|s|3"},
         {"games", "server_record_event", "{\"server_key\":\"k\",\"user_uid\":\"u\",\"name\":\"n\"}", "ServerRecordEvent|k|u|n"},
         {"games", "server_progress", "{\"server_key\":\"k\",\"user_uid\":\"u\"}", "ServerProgressRead|k|u"},
-        {"lobby", "create_lobby", "{\"lobby_type\":\"duel\"}", "CreateLobby|duel"},
+        {"lobby", "create_lobby", "{\"lobby_type\":\"relay\"}", "CreateLobby|relay"},
         {"lobby", "join_lobby", "{\"lobby_id\":\"l1\"}", "JoinLobby|l1"},
         {"lobby", "leave_lobby", "{}", "LeaveLobby"},
         {"ice", "fetch_ice", "{\"session_id\":\"s1\"}", "FetchIce|s1"},
@@ -145,7 +145,7 @@ int main() {
         client.set_lobby_socket(&socket);
         call("games", "configure_analytics", "{\"app_id\":\"g\"}");
         sent.clear();
-        expect(call("lobby", "create_lobby", "{\"lobby_type\":\"duel\"}").data_json.find("\"pending\":true") != std::string::npos &&
+        expect(call("lobby", "create_lobby", "{\"lobby_type\":\"relay\"}").data_json.find("\"pending\":true") != std::string::npos &&
                    std::string(last()) == "RequestToken|lobby", "asks the library for a lobby token");
         expect(sent.size() == 1 && sent[0].url == "https://api.blazium.online/api/v1/private/lobbies" && sent[0].authorization == "Bearer T", "and asks for the way in with it");
         client.set_lobby_socket(nullptr);

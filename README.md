@@ -125,7 +125,7 @@ function init(self)
             print("The lobby is gone: " .. message.reason) -- connection_lost or account_changed
         end
     end)
-    local started = json.decode(blazium.lobby.create_lobby({ lobby_type = "duel", max_players = 2 }))
+    local started = json.decode(blazium.lobby.create_lobby({ lobby_type = "relay", max_players = 2 }))
     self.lobby_call = started.ok and started.data.id
 end
 
@@ -145,7 +145,7 @@ end
 ```
 
 - `create_lobby`, `join_lobby` and `list_lobbies` return at once with an `id`. Ask for the answer in `update`. While the game enters a lobby, a second call of this kind gets `BUSY`.
-- `create_lobby` takes `lobby_type`, `name`, `max_players`, `password` and `tags`. `join_lobby` takes `lobby_id` and `password`.
+- `create_lobby` takes `lobby_type`, `name`, `max_players`, `password` and `tags`. `lobby_type` is the type that is set for your game, `relay` or `scripted`. The lobby server refuses every other text. `join_lobby` takes `lobby_id` and `password`.
 - The actions, such as `send_action` and `send_chat`, return the `request_id`. The answer of the server comes to the listener as `lobby.message` with the same number in `id`. Without a lobby they get `NO_LOBBY`.
 - `is_open`, `current_lobby_id` and `my_peer_id` say where the player is.
 - When the connection is lost, the listener gets `lobby.closed`. The extension does not join again by itself: call `join_lobby` with the `lobby` from the event.

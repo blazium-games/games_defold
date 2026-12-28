@@ -292,7 +292,7 @@ struct Game {
         server("{\"id\":\"1\",\"ok\":true,\"payload\":{\"op\":\"authorized\",\"user_id\":\"peer-1\"}}");
     }
     void create() {
-        lobby("create_lobby", "{\"lobby_type\":\"duel\"}");
+        lobby("create_lobby", "{\"lobby_type\":\"relay\"}");
         enter();
         server("{\"id\":\"2\",\"ok\":true,\"payload\":{\"lobby_id\":\"L1\",\"peers\":[\"peer-1\"]}}");
         expect(result().ok, "created");
@@ -305,16 +305,16 @@ void into_a_lobby() {
     expect(game.lobby("is_open").data_json == "{\"open\":false}", "closed at first");
     expect(game.lobby("send_action", "{\"action_id\":\"move\"}").code == "NO_LOBBY", "no action without a lobby");
     expect(game.lobby("create_lobby").code == "BAD_REQUEST" && game.lobby("join_lobby").code == "BAD_REQUEST" &&
-               game.lobby("create_lobby", "{\"lobby_type\":\"duel\",\"tags\":[}").code == "BAD_REQUEST" && game.asked.empty(), "wrong arguments send nothing");
+               game.lobby("create_lobby", "{\"lobby_type\":\"relay\",\"tags\":[}").code == "BAD_REQUEST" && game.asked.empty(), "wrong arguments send nothing");
 
-    const blazium::Result started = game.lobby("create_lobby", "{\"lobby_type\":\"duel\",\"name\":\"A \\\"b\\\"\",\"max_players\":4,\"password\":\"pw\",\"tags\":{\"mode\":\"fast\"},\"other\":1}");
+    const blazium::Result started = game.lobby("create_lobby", "{\"lobby_type\":\"relay\",\"name\":\"A \\\"b\\\"\",\"max_players\":4,\"password\":\"pw\",\"tags\":{\"mode\":\"fast\"},\"other\":1}");
     expect(started.data_json == "{\"pending\":true,\"id\":1}", "returns at once");
     expect(game.asked.size() == 1 && game.asked[0].url == kService + "games/" + kGame + "/tokens" && game.asked[0].body == "{\"audience\":\"lobby\"}" &&
                game.asked[0].authorization == "Bearer login-1", "the login only buys a token");
     expect(game.lobby("join_lobby", "{\"lobby_id\":\"L2\"}").code == "BUSY", "one way in at a time");
     game.token();
     expect(game.asked.size() == 2 && game.asked[1].url == kService + "lobbies" && game.asked[1].authorization == "Bearer scoped" &&
-               game.asked[1].body == "{\"game_uid\":\"" + kGame + "\",\"lobby_type\":\"duel\"}", "the way in");
+               game.asked[1].body == "{\"game_uid\":\"" + kGame + "\",\"lobby_type\":\"relay\"}", "the way in");
     expect(game.pipe.urls.empty(), "no connection without a ticket");
     game.admit();
     expect(game.pipe.urls.size() == 1 && game.pipe.urls[0] == "wss://lobby.blazium.online/" && game.pipe.sent.empty(), "the address has no ticket in it");
@@ -324,7 +324,7 @@ void into_a_lobby() {
     game.server("{\"id\":\"1\",\"ok\":true,\"payload\":{\"op\":\"authorized\",\"user_id\":\"peer-1\"}}");
     expect(game.heard.empty(), "the answer to the ticket is not for the game");
     expect(game.pipe.sent.size() == 2 && has(game.pipe.sent[1], "\"op\":\"create_lobby\"") &&
-               has(game.pipe.sent[1], "\"payload\":{\"game_uid\":\"" + kGame + "\",\"lobby_type\":\"duel\",\"name\":\"A \\\"b\\\"\",\"max_players\":4,\"password\":\"pw\",\"tags\":{\"mode\":\"fast\"}}"), "then the lobby");
+               has(game.pipe.sent[1], "\"payload\":{\"game_uid\":\"" + kGame + "\",\"lobby_type\":\"relay\",\"name\":\"A \\\"b\\\"\",\"max_players\":4,\"password\":\"pw\",\"tags\":{\"mode\":\"fast\"}}"), "then the lobby");
     expect(has(game.result().data_json, "\"pending\":true"), "pending until the server answers");
     const std::string made = "{\"id\":\"2\",\"ok\":true,\"payload\":{\"lobby_id\":\"L9\",\"id\":7,\"peers\":[\"peer-1\"]}}";
     game.server(made);
@@ -424,7 +424,7 @@ void what_goes_wrong() {
     }
     {
         Game game;
-        game.lobby("create_lobby", "{\"lobby_type\":\"duel\"}");
+        game.lobby("create_lobby", "{\"lobby_type\":\"relay\"}");
         game.token();
         game.admit();
         game.event(blazium::SocketEvent::Opened);
@@ -515,7 +515,7 @@ void server_not_checked() {
     Game game;
     game.client.set_login_allowed(false);
     for (const char* name : {"create_lobby", "join_lobby", "list_lobbies", "subscribe_lobbies", "send_action", "send_chat"}) {
-        expect(game.lobby(name, "{\"lobby_type\":\"duel\",\"lobby_id\":\"L1\"}").code == "SERVER_NOT_CHECKED", std::string(name) + " sends nothing");
+        expect(game.lobby(name, "{\"lobby_type\":\"relay\",\"lobby_id\":\"L1\"}").code == "SERVER_NOT_CHECKED", std::string(name) + " sends nothing");
     }
     expect(game.asked.empty() && game.pipe.urls.empty(), "no request and no connection");
     expect(game.lobby("is_open").ok && game.lobby("leave_lobby").ok, "what sends nothing still answers");
