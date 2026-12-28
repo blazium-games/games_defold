@@ -25,11 +25,15 @@ def arguments(description):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("bob", type=Path)
     parser.add_argument("certificate", type=Path, help="PEM with key and certificate for the local server")
+    parser.add_argument("--strangers", action="store_true", help="The game knows only the usual authorities, so it must refuse the local server")
     return parser.parse_args()
 
 
 def play(args, title, service, hosts, folder, samples=(), quits=False):
-    """Runs tests/<folder> until it prints "TEST end" and gives back what it printed. With quits, it ends itself."""
+    """Runs tests/<folder> until it prints "TEST end" and gives back what it printed. With quits, it ends itself.
+
+    The game checks the certificate of the server, as the README asks for.
+    """
     for host in hosts:
         if socket.gethostbyname(host) != "127.0.0.1":
             raise SystemExit(f"Point {host} to 127.0.0.1 first")
@@ -46,6 +50,13 @@ def play(args, title, service, hosts, folder, samples=(), quits=False):
             "bootstrap": {"main_collection": f"/{folder}/main.collectionc"},
             "input": {"game_binding": "/blazium_games/bug_form/bug_form.input_bindingc"},
         })
+        if args.strangers:
+            settings["network"] = {"ssl_certificates": "/builtins/ca-certificates/cacert.pem"}
+        else:
+            settings["network"] = {"ssl_certificates": "/local.pem"}
+            own = args.certificate.read_text()
+            # Defold reads one byte more than the file has, and needs a zero there. Large files get zeroed memory.
+            (project / "local.pem").write_text(own[own.index("-----BEGIN CERTIFICATE"):] + "\n" * 300_000)
         with (project / "game.project").open("w", encoding="utf-8") as output:
             settings.write(output)
         subprocess.run([
@@ -54,6 +65,7 @@ def play(args, title, service, hosts, folder, samples=(), quits=False):
         ], cwd=project, check=True)
         engine = project / "build/x86_64-linux/dmengine"
         engine.chmod(0o755)
+        shutil.copy(next(project.glob("build/**/ssl_keys.pem")), engine.parent)  # where a bundle has it
 
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(args.certificate)
@@ -82,4 +94,6 @@ def play(args, title, service, hosts, folder, samples=(), quits=False):
         print(text)
         if code != (0 if quits else None) or "TEST end" not in text or "ERROR:SCRIPT" in text:
             raise SystemExit(f"The game did not get all answers, or ended wrong ({code})")
+        if "SSL verification enabled" not in text or "blazium_games: set network.ssl_certificates" in text:
+            raise SystemExit("The game did not check the server")
         return text

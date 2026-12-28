@@ -144,8 +144,15 @@ def check(text):
     assert [line for line in heard if line.startswith("closed")] == ["closed connection_lost L5"], heard
 
 
+def check_strangers(text):
+    assert re.search(r'TEST created frames \d+ \{.*"code":"NETWORK"', text), text
+    assert not requests and not connections, "the login went to a server that nobody knows"
+
+
 def main():
-    check(play(arguments(__doc__), "Lobby test", Service, ("api.blazium.online", "lobby.blazium.online"), "lobby", quits=True))
+    args = arguments(__doc__)
+    text = play(args, "Lobby test", Service, ("api.blazium.online", "lobby.blazium.online"), "lobby", quits=True)
+    (check_strangers if args.strangers else check)(text)
     print("Lobby ok")
 
 

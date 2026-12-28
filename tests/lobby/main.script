@@ -67,7 +67,10 @@ function update(self, dt)
     self.call = nil
     local name = steps[self.step].name
     print("TEST " .. name .. " frames " .. self.frames .. " " .. text)
-    if name == "created" then
+    if name == "created" and not result.ok then
+        print("TEST end") -- with --strangers
+        self.quit = 5
+    elseif name == "created" then
         act({ action_id = "move", params = { text = string.rep("y", 70000) } })
     elseif name == "joined" then
         act({ action_id = "cut" })

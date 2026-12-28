@@ -11,6 +11,9 @@ main_collection = /example/main.collectionc
 [input]
 game_binding = /example/game.input_bindingc
 
+[network]
+ssl_certificates = /builtins/ca-certificates/cacert.pem
+
 [display]
 width = 640
 height = 360

@@ -15,6 +15,15 @@ The dependency entry for a project with no other libraries is shown below. When 
 dependencies#0 = https://github.com/blazium-games/games_defold/releases/latest/download/blazium-games.zip
 ```
 
+Set `network.ssl_certificates` in `game.project` to `/builtins/ca-certificates/cacert.pem`. Without it, Defold encrypts the connection but does not check who the server is, and someone on the same network could read the player's login.
+
+```ini
+[network]
+ssl_certificates = /builtins/ca-certificates/cacert.pem
+```
+
+The log of a debug build then says `SSL verification enabled`. Without that line, the check is off. In a debug build without the setting, the extension writes a warning once at the start.
+
 The Lua tables are available on startup. To check installation without an account or sending data, put this in a script. You can also open the included `game.project` and build the [example](example/example.script).
 
 ```lua
@@ -126,7 +135,7 @@ end
 - When the connection is lost, the listener gets `lobby.closed`. The extension does not join again by itself: call `join_lobby` with the `lobby` from the event.
 - The player is in one lobby at a time. `leave_lobby` and the end of the game close the connection.
 - The lobby server gets a ticket for this one connection. The login of the player goes only to `api.blazium.online`.
-- The connection is encrypted. Defold checks who the server is only when your project sets `network.ssl_certificates` in `game.project`. This is true for every request of a Defold game.
+- Set `network.ssl_certificates`, see [Install](#install). It is needed here too.
 - Up to version 1.1.3 these calls sent nothing on desktop and phones.
 
 ## Scripted API
@@ -156,6 +165,7 @@ end
 - The game is the one from the library, `restore_session` or `configure_analytics`. You can also give `game_uid`.
 - The answer has `status` and `body`. An error has `code`, `message` and `retryable`, and `key` and `status` when the service answered. `key` is the reason that your script gave, such as `not_enough_coins`.
 - The codes are the same as in the browser: `AUTH_REQUIRED`, `RATE_LIMITED`, `FEATURE_OFF`, `BAD_REQUEST`, `SERVER_ERROR` and `NETWORK`. Errors of the native library keep their own codes.
+- Set `network.ssl_certificates` in `game.project` to `/builtins/ca-certificates/cacert.pem`. Without it, Defold encrypts the connection but does not check who the server is, and someone on the same network could read the player's login.
 - The extension gets a short token for this game and sends only that. The player's login never goes to the Scripted API.
 - After 429, 503 or no answer in 15 seconds it tries up to three more times, with the same `Idempotency-Key`, so a write counts once. Any other error from 500 on is not repeated, because your script may have changed something already. Give your own `idempotency_key` (16 to 128 characters) when the same write may start again later.
 - `get_public_config({ channel = "stable" })` reads the public config values in the same way.

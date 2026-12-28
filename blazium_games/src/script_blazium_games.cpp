@@ -93,6 +93,11 @@ static dmExtension::Result Initialize(dmExtension::Params* params) {
     g_Client.set_lobby_socket(BlaziumGames_LobbySocket());
 #ifdef DM_DEBUG
     g_Client.set_debug_engine(true);
+    const char* certificates = dmConfigFile::GetString(params->m_ConfigFile, "network.ssl_certificates", "");
+    if (certificates == 0 || certificates[0] == 0) {
+        dmLogWarning("blazium_games: set network.ssl_certificates in game.project to /builtins/ca-certificates/cacert.pem. "
+                     "Without it, Defold does not check who the server is, and someone on the same network could read the player's login.");
+    }
 #else
     g_Client.set_debug_engine(false);
 #endif

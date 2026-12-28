@@ -31,7 +31,9 @@ using Clock = std::chrono::steady_clock;
 
 const int kDialMicroseconds = 10 * 1000 * 1000;
 const int kReadMicroseconds = 10 * 1000; // a message of the game waits for this at most
-const size_t kMaxWaiting = 1024;         // messages that the game did not take yet
+// Messages that the game did not take yet. With more, the thread stops reading.
+const size_t kMaxWaiting = 1024;
+const size_t kMaxWaitingBytes = 4 * 1024 * 1024;
 
 // One connection. The thread and the game share it, and the last of them frees it.
 struct Connection {
@@ -40,6 +42,7 @@ struct Connection {
     std::mutex lock; // for the two queues
     std::deque<std::string> outgoing;
     std::deque<blazium::SocketEvent> incoming;
+    size_t incoming_bytes = 0;
     std::atomic<bool> open{false};
     std::atomic<bool> stop{false};
     std::atomic<bool> done{false};
@@ -70,6 +73,7 @@ void GiveEvents(Connection& connection, blazium::WebSocket& web) {
     blazium::SocketEvent event;
     std::lock_guard<std::mutex> hold(connection.lock);
     while (web.next(event)) {
+        connection.incoming_bytes += event.text.size();
         connection.incoming.push_back(std::move(event));
     }
 }
@@ -81,12 +85,12 @@ void Talk(Connection& connection, dmSSLSocket::Socket socket, blazium::WebSocket
     bool waiting_for_pong = false;
     while (!web.finished()) {
         std::deque<std::string> outgoing;
-        size_t unread = 0;
+        bool full = false;
         const bool stop = connection.stop; // first this: what the game sent before it left still goes out
         {
             std::lock_guard<std::mutex> hold(connection.lock);
             outgoing.swap(connection.outgoing);
-            unread = connection.incoming.size();
+            full = connection.incoming.size() > kMaxWaiting || connection.incoming_bytes > kMaxWaitingBytes;
         }
         for (const std::string& text : outgoing) {
             web.send(text);
@@ -109,7 +113,9 @@ void Talk(Connection& connection, dmSSLSocket::Socket socket, blazium::WebSocket
         if (web.finished()) {
             break;
         }
-        if (unread > kMaxWaiting) {
+        if (full) {
+            heard = now; // the server is not silent, nobody listens
+            waiting_for_pong = false;
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
@@ -123,7 +129,9 @@ void Talk(Connection& connection, dmSSLSocket::Socket socket, blazium::WebSocket
             if (!answer.empty() && !SendAll(socket, answer)) {
                 web.lost();
             }
-        } else if (result != dmSocket::RESULT_WOULDBLOCK && result != dmSocket::RESULT_TRY_AGAIN) {
+        } else if (result == dmSocket::RESULT_WOULDBLOCK || result == dmSocket::RESULT_TRY_AGAIN) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10)); // on Apple systems Receive does not wait
+        } else {
             web.lost();
         }
         GiveEvents(connection, web);
@@ -199,6 +207,7 @@ public:
         }
         out = std::move(now_->incoming.front());
         now_->incoming.pop_front();
+        now_->incoming_bytes -= out.text.size();
         return true;
     }
 
