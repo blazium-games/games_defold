@@ -330,6 +330,67 @@ void in_the_browser() {
     expect(failed.code == "BAD_REQUEST" && failed.key == "not_enough_coins" && failed.status == 422, "the same error in the browser");
 }
 
+void other_page_calls() {
+    struct Pages : blazium::Host {
+        std::vector<std::string> methods;
+        std::vector<int> dropped;
+        int at_once = 0;
+        std::deque<std::pair<int, std::string>> answers;
+        bool has_blazium() const override { return true; }
+        blazium::Result godot_call(const std::string&, const std::string&) override {
+            ++at_once;
+            return blazium::page_answer("{\"ok\":true,\"show\":true}");
+        }
+        blazium::Result post_token(const std::string&, const std::string&) override { return {}; }
+        int godot_start(const std::string& method, const std::string&) override {
+            methods.push_back(method);
+            return 100 + static_cast<int>(methods.size());
+        }
+        bool godot_result(int id, blazium::Result& out) override {
+            for (auto it = answers.begin(); it != answers.end(); ++it) {
+                if (it->first == id) {
+                    out = blazium::page_answer(it->second);
+                    answers.erase(it);
+                    return true;
+                }
+            }
+            return false;
+        }
+        void godot_drop(int id) override { dropped.push_back(id); }
+    } page;
+    blazium::Client client;
+    auto call = [&](const char* table, const char* name, const std::string& args) {
+        blazium::CallInput in;
+        in.web = true;
+        in.table = table;
+        in.name = name;
+        in.args_json = args;
+        return client.call(in, &page);
+    };
+    expect(call("games", "ownership", "{}").data_json == "{\"pending\":true,\"id\":1}", "ownership is answered later");
+    expect(call("lobby", "send_action", "{\"action_id\":\"move\"}").data_json == "{\"pending\":true,\"id\":2}", "so is a lobby action");
+    call("games", "progress", "{}");
+    page.answers = {{102, "{\"ok\":true,\"data\":{\"request_id\":\"7\",\"lobby\":\"L\"}}"},
+                    {101, "{\"ok\":true,\"data\":{\"ok\":true,\"owned\":true,\"id\":\"x\"}}"},
+                    {103, "{\"ok\":false,\"error\":{\"code\":\"AUTH_REQUIRED\",\"message\":\"sign in\",\"retryable\":false}}"}};
+    expect(call("games", "result", "{\"id\":1}").data_json == "{\"pending\":false,\"id\":1,\"ok\":true,\"owned\":true}", "the fields of the page");
+    expect(call("lobby", "result", "{\"id\":2}").data_json == "{\"pending\":false,\"id\":2,\"request_id\":\"7\",\"lobby\":\"L\"}", "answers come in any order");
+    expect(call("service", "result", "{\"id\":3}").code == "AUTH_REQUIRED", "the error of the page");
+    expect(call("service", "call_service", "{\"method\":\"defoldConsent.poll\",\"params\":{}}").ok && page.at_once == 1, "the consent window is answered at once");
+
+    call("games", "ownership", "{}");
+    for (int i = 0; i < 100; ++i) {
+        expect(call("games", "track", "{\"name\":\"step\"}").ok, "events always go out");
+    }
+    expect(page.dropped.size() == 69 && page.methods.size() == 104, "answers to events do not pile up");
+    expect(has(call("games", "result", "{\"id\":4}").data_json, "\"pending\":true"), "and do not push out a call that the game waits for");
+    for (int i = 0; i < 31; ++i) {
+        expect(call("games", "progress", "{}").ok, "32 calls fit");
+    }
+    expect(call("games", "progress", "{}").code == "BUSY", "one more does not");
+    expect(call("games", "track", "{\"name\":\"step\"}").ok, "an event still goes out");
+}
+
 void headers() {
     const auto read = [](const std::string& line) {
         blazium::HttpResponse out;
@@ -352,6 +413,7 @@ int main() {
     anonymous_and_many();
     one_token();
     in_the_browser();
+    other_page_calls();
     headers();
     if (g_failures != 0) {
         std::cerr << g_failures << " failure(s)\n";

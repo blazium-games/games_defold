@@ -57,6 +57,8 @@ struct Host {
     // Like godot_start for a bug report. The page keeps the play session and the player's choice, so it adds the session.
     virtual int start_bug_report(const std::string& params_json) { return godot_start("bugs.report", params_json); }
     virtual bool godot_result(int, Result&) { return false; }
+    // Nobody will ask for this answer.
+    virtual void godot_drop(int) {}
 };
 
 struct HttpResponse {
@@ -186,7 +188,7 @@ struct EventBatch;
 // The last bug report. A network thread may finish it, so it has its own lock.
 struct BugReport;
 
-// One Scripted API call from its start until the game took the answer.
+// One call that is answered later, from its start until the game took the answer.
 struct SapiCall;
 
 struct BugText {
@@ -241,6 +243,9 @@ private:
     Result bug_report_result(Host* host);
     Result sapi_request(const std::string& args_json, SapiCall& call) const;
     Result start_sapi(const CallInput& in, Host* host);
+    Result start_page_call(Host* host, const std::string& method, const std::string& params);
+    void ask_page(SapiCall& call, Host* host);
+    bool room_for_call(Host* host);
     void step_sapi(SapiCall& call, int64_t now_ms);
     Result sapi_result(const CallInput& in, Host* host);
     HttpRequest bug_request(const BugText& bug, const std::string& picture, const std::string& type, const std::string& id, bool signed_in) const;

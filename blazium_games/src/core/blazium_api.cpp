@@ -160,6 +160,10 @@ constexpr Spec kSpecs[] = {
     {"sapi", "call_logic", WebPolicy::Call, "sapi.call"},
     {"sapi", "get_public_config", WebPolicy::Call, "sapi.call"},
     {"sapi", "result", WebPolicy::Local, ""},
+    {"games", "result", WebPolicy::Local, ""},
+    {"lobby", "result", WebPolicy::Local, ""},
+    {"ice", "result", WebPolicy::Local, ""},
+    {"service", "result", WebPolicy::Local, ""},
     {"service", "is_web_bridged", WebPolicy::Local, ""},
     {"service", "is_initialized", WebPolicy::Local, ""},
     {"service", "server_now", WebPolicy::Call, "time.now"},
@@ -221,6 +225,7 @@ const char* kRequired[] = {
     "ice.set_ice_enabled", "ice.cancel_ice_hold", "ice.forget_session", "ice.hold_ice", "ice.note_lobby",
     "ice.fetch_ice", "ice.signal_url", "ice.user_from_jwt", "ice.player_id",
     "sapi.invoke", "sapi.call_logic", "sapi.get_public_config", "sapi.result",
+    "games.result", "lobby.result", "ice.result", "service.result",
     "service.is_web_bridged", "service.is_initialized", "service.server_now", "service.prompt_sign_in",
     "service.gameplay_start", "service.gameplay_stop", "service.game_ready", "service.call_service",
     "service.lobby_token", "service.ice_servers", "service.handle_event", "service.parse_launch_context",
@@ -3526,10 +3531,12 @@ struct HttpAnswer {
     HttpResponse response;
 };
 
-// One call from invoke() until result() gave its answer to the game.
+// One call from its start until result() gave its answer to the game.
 struct SapiCall {
     int id = 0;
-    int page_id = 0; // on HTML5 the page sends the call
+    int page_id = 0;        // on HTML5 the page sends the call
+    bool page_call = false; // a call of the page that is not for the Scripted API
+    bool quiet = false;     // a call like track(), whose answer few games read
     HttpRequest request;
     std::string game;
     bool anonymous = false;
@@ -3856,6 +3863,85 @@ Result Client::sapi_request(const std::string& args_json, SapiCall& call) const 
     return ok_data("{}");
 }
 
+// Takes the answer of the page, when it is there.
+void Client::ask_page(SapiCall& call, Host* host) {
+    Result page;
+    if (call.done || call.page_id == 0 || host == nullptr || !host->godot_result(call.page_id, page)) {
+        return;
+    }
+    if (page.ok) {
+        std::string data;
+        find_raw_field(parse_top_level_object(page.data_json), "data", data);
+        if (!call.page_call) {
+            page = sapi_success(call.id, 200, data.empty() ? "null" : data);
+        } else {
+            // The fields of the page go next to id and pending, as in the answers on desktop and phones.
+            std::string out = "{\"pending\":false,\"id\":" + std::to_string(call.id);
+            if (!data.empty() && data[0] == '{') {
+                for (const auto& pair : parse_top_level_object(data)) {
+                    if (pair.first != "pending" && pair.first != "id") {
+                        out += "," + json_quote(pair.first) + ":" + pair.second;
+                    }
+                }
+            } else if (!data.empty()) {
+                out += ",\"value\":" + data;
+            }
+            page = ok_data(out + "}");
+        }
+    }
+    call.finish(page);
+}
+
+// A game that never asks for its answers must not fill the memory. First the answers go that few games read.
+bool Client::room_for_call(Host* host) {
+    if (sapi_calls_.size() < kMaxSapiCalls) {
+        return true;
+    }
+    auto old = std::find_if(sapi_calls_.begin(), sapi_calls_.end(), [](const std::shared_ptr<SapiCall>& call) { return call->quiet; });
+    if (old == sapi_calls_.end()) {
+        for (const auto& call : sapi_calls_) {
+            ask_page(*call, host);
+        }
+        old = std::find_if(sapi_calls_.begin(), sapi_calls_.end(), [](const std::shared_ptr<SapiCall>& call) { return call->done; });
+    }
+    if (old == sapi_calls_.end()) {
+        return false;
+    }
+    if (!(*old)->done && (*old)->page_id != 0 && host != nullptr) {
+        host->godot_drop((*old)->page_id);
+    }
+    sapi_calls_.erase(old);
+    return true;
+}
+
+// The page answers every call later, so the game gets a number and asks for the answer with result().
+Result Client::start_page_call(Host* host, const std::string& method, const std::string& params) {
+    if (method.rfind("defoldConsent.", 0) == 0) {
+        return host->godot_call(method, params); // answered by the extension itself, at once
+    }
+    static const std::set<std::string> read = {"analytics.getState", "analytics.flush", "analytics.configure", "analytics.setConsent",
+                                               "analytics.resetInstallId", "analytics.deleteMyData"};
+    const bool quiet = method.rfind("lifecycle.", 0) == 0 || (method.rfind("analytics.", 0) == 0 && read.count(method) == 0);
+    const bool room = room_for_call(host);
+    if (!room && !quiet) {
+        return fail("BUSY", "32 calls are still waiting for an answer", true);
+    }
+    auto call = std::make_shared<SapiCall>();
+    call->page_id = host->godot_start(method, params);
+    if (call->page_id == 0) {
+        return fail("NO_HOST", "window.Blazium is not available");
+    }
+    call->id = next_sapi_id_++;
+    call->page_call = true;
+    call->quiet = quiet;
+    if (room) {
+        sapi_calls_.push_back(call);
+    } else {
+        host->godot_drop(call->page_id); // an event goes out in any case
+    }
+    return ok_data("{\"pending\":true,\"id\":" + std::to_string(call->id) + "}");
+}
+
 Result Client::start_sapi(const CallInput& in, Host* host) {
     std::string args = trim(in.args_json);
     if (in.name == "get_public_config") {
@@ -3877,13 +3963,8 @@ Result Client::start_sapi(const CallInput& in, Host* host) {
         }
     }
 
-    if (sapi_calls_.size() >= kMaxSapiCalls) {
-        // A game that never asks for its answers must not fill the memory.
-        auto old = std::find_if(sapi_calls_.begin(), sapi_calls_.end(), [](const std::shared_ptr<SapiCall>& call) { return call->done; });
-        if (old == sapi_calls_.end()) {
-            return fail("BUSY", "32 calls are still waiting for an answer", true);
-        }
-        sapi_calls_.erase(old);
+    if (!room_for_call(host)) {
+        return fail("BUSY", "32 calls are still waiting for an answer", true);
     }
 
     auto call = std::make_shared<SapiCall>();
@@ -4044,15 +4125,7 @@ Result Client::sapi_result(const CallInput& in, Host* host) {
         if (call.id != id) {
             continue;
         }
-        Result page;
-        if (!call.done && call.page_id != 0 && host != nullptr && host->godot_result(call.page_id, page)) {
-            if (page.ok) {
-                std::string body;
-                find_raw_field(parse_top_level_object(page.data_json), "data", body);
-                page = sapi_success(call.id, 200, body.empty() ? "null" : body);
-            }
-            call.finish(page);
-        }
+        ask_page(call, host);
         if (!call.done) {
             return ok_data("{\"pending\":true,\"id\":" + std::to_string(id) + "}");
         }
@@ -4086,10 +4159,10 @@ Result Client::call(const CallInput& in, Host* host) {
     if (in.table == "games" && (in.name == "take_bug_picture" || in.name == "bug_picture" || in.name == "drop_bug_picture")) {
         return bug_picture_call(in);
     }
+    if (in.name == "result") {
+        return sapi_result(in, host);
+    }
     if (in.table == "sapi") {
-        if (in.name == "result") {
-            return sapi_result(in, host);
-        }
         if (in.web && (host == nullptr || !host->has_blazium())) {
             return fail("NO_HOST", "window.Blazium is not available");
         }
@@ -4106,7 +4179,7 @@ Result Client::call(const CallInput& in, Host* host) {
         if (method.empty()) {
             return fail("BAD_REQUEST", "method is required");
         }
-        return host->godot_call(method, field(in.args_json, "params").empty() ? "{}" : field(in.args_json, "params"));
+        return start_page_call(host, method, field(in.args_json, "params").empty() ? "{}" : field(in.args_json, "params"));
     }
     if (in.web) {
         if (spec->web == WebPolicy::Unsupported) {
@@ -4129,7 +4202,7 @@ Result Client::call(const CallInput& in, Host* host) {
                     payload << ",\"fields\":{\"ms\":" << ms << "}";
                 }
                 payload << "}";
-                return host->godot_call("analytics.track", payload.str());
+                return start_page_call(host, "analytics.track", payload.str());
             }
             if (in.table == "games" && in.name == "record_standard_events") {
                 const auto pairs = parse_top_level_object(in.args_json);
@@ -4140,15 +4213,15 @@ Result Client::call(const CallInput& in, Host* host) {
                     return fail("BAD_REQUEST", "choose a launch event (session_start, boot_ok, first_input, session_end, quit)");
                 }
                 if (ev == "session_start") {
-                    return host->godot_call("analytics.startSession", "{}");
+                    return start_page_call(host, "analytics.startSession", "{}");
                 }
                 if (ev == "session_end") {
                     int64_t secs = 0;
                     if (find_int64_field(pairs, "seconds", secs)) {
                         secs = std::max<int64_t>(0, std::min<int64_t>(86400, secs));
-                        return host->godot_call("analytics.endSession", "{\"seconds\":" + std::to_string(secs) + "}");
+                        return start_page_call(host, "analytics.endSession", "{\"seconds\":" + std::to_string(secs) + "}");
                     }
-                    return host->godot_call("analytics.endSession", "{}");
+                    return start_page_call(host, "analytics.endSession", "{}");
                 }
                 std::ostringstream payload;
                 payload << "{\"name\":" << json_quote(ev);
@@ -4159,7 +4232,7 @@ Result Client::call(const CallInput& in, Host* host) {
                     payload << ",\"fields\":{\"ms\":" << ms << "}";
                 }
                 payload << "}";
-                return host->godot_call("analytics.track", payload.str());
+                return start_page_call(host, "analytics.track", payload.str());
             }
             if (in.table == "games" && in.name == "record_standard_batch") {
                 const auto pairs = parse_top_level_object(in.args_json);
@@ -4189,9 +4262,9 @@ Result Client::call(const CallInput& in, Host* host) {
                         return fail("BAD_REQUEST", "choose launch events only (session_start, boot_ok, first_input, session_end, quit)");
                     }
                     if (ev == "session_start") {
-                        last = host->godot_call("analytics.startSession", "{}");
+                        last = start_page_call(host, "analytics.startSession", "{}");
                     } else if (ev == "session_end") {
-                        last = host->godot_call("analytics.endSession",
+                        last = start_page_call(host, "analytics.endSession",
                                                 has_secs ? ("{\"seconds\":" + std::to_string(std::max<int64_t>(0, std::min<int64_t>(86400, secs))) + "}") : "{}");
                     } else {
                         std::ostringstream payload;
@@ -4200,7 +4273,7 @@ Result Client::call(const CallInput& in, Host* host) {
                             payload << ",\"fields\":{\"ms\":" << std::max<int64_t>(0, std::min<int64_t>(600000, ms)) << "}";
                         }
                         payload << "}";
-                        last = host->godot_call("analytics.track", payload.str());
+                        last = start_page_call(host, "analytics.track", payload.str());
                     }
                     if (!last.ok) {
                         return last;
@@ -4209,7 +4282,7 @@ Result Client::call(const CallInput& in, Host* host) {
                 return last;
             }
             const std::string method = spec->godot[0] ? spec->godot : field(in.args_json, "method");
-            return host->godot_call(method, in.args_json);
+            return start_page_call(host, method, in.args_json);
         }
         if (spec->web == WebPolicy::Token) {
             std::string audience = field(in.args_json, "audience");

@@ -103,14 +103,21 @@ var LibraryBlaziumGames = {
     },
 
     // The page answers after a network call. Start one, then ask for its answer each frame.
-    BlaziumGames_Start__deps: ["$BlaziumGamesCalls"],
+    BlaziumGames_Start__deps: ["$BlaziumGamesCalls", "$BlaziumConsent"],
     BlaziumGames_Start: function (methodPtr, paramsPtr) {
         var host = (typeof window !== "undefined") ? window.Blazium : null;
         if (!host || typeof host.godotCall !== "function") {
             return 0;
         }
+        var method = UTF8ToString(methodPtr);
+        var params = UTF8ToString(paramsPtr);
+        if (method === "analytics.screen") {
+            BlaziumConsent(host, method, params);
+        }
         var id = BlaziumGamesCalls.next++;
-        host.godotCall(UTF8ToString(methodPtr), UTF8ToString(paramsPtr), function (json) {
+        BlaziumGamesCalls.done[id] = null; // null: on its way
+        host.godotCall(method, params, function (json) {
+            if (BlaziumGamesCalls.done[id] !== null) return; // dropped
             BlaziumGamesCalls.done[id] = json || "{\"ok\":false,\"error\":{\"code\":\"SERVER_ERROR\",\"message\":\"the page gave no answer\",\"retryable\":true}}";
         });
         return id;
@@ -154,7 +161,7 @@ var LibraryBlaziumGames = {
     BlaziumGames_Result__deps: ["$BlaziumGamesCalls"],
     BlaziumGames_Result: function (id) {
         var text = BlaziumGamesCalls.done[id];
-        if (text === undefined) {
+        if (!text) {
             return 0;
         }
         delete BlaziumGamesCalls.done[id];
@@ -162,6 +169,12 @@ var LibraryBlaziumGames = {
         var out = _malloc(size);
         stringToUTF8(text, out, size);
         return out;
+    },
+
+    // Nobody will ask for this answer, so do not keep it.
+    BlaziumGames_Drop__deps: ["$BlaziumGamesCalls"],
+    BlaziumGames_Drop: function (id) {
+        delete BlaziumGamesCalls.done[id];
     },
 
     BlaziumGames_Token: function (urlPtr, audiencePtr) {

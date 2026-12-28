@@ -25,6 +25,7 @@ char* BlaziumGames_Call(const char* method, const char* params);
 int BlaziumGames_Start(const char* method, const char* params);
 int BlaziumGames_StartReport(const char* params);
 char* BlaziumGames_Result(int id);
+void BlaziumGames_Drop(int id);
 char* BlaziumGames_Token(const char* url, const char* audience);
 void BlaziumGames_Listen(void (*callback)(const char* name, const char* json));
 }
@@ -57,6 +58,7 @@ public:
         out = Parse(text);
         return true;
     }
+    void godot_drop(int id) override { BlaziumGames_Drop(id); }
     blazium::Result post_token(const std::string& url, const std::string& audience) override {
         return Parse(BlaziumGames_Token(url.c_str(), audience.c_str()));
     }

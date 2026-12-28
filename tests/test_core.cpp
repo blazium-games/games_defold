@@ -36,7 +36,7 @@ public:
     }
     int godot_start(const std::string& method, const std::string&) override {
         last_method = method;
-        return method == "sapi.call" ? 1 : 0;
+        return 1;
     }
     blazium::Result post_token(const std::string& url, const std::string& audience) override {
         last_url = url;

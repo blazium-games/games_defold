@@ -34,7 +34,7 @@ Projects moving from an engine with Blazium built in should switch to the offici
 | `blazium.sapi` | yes | yes | yes. Without `anonymous = true` it needs a session from `restore_session` |
 | Sign-in with `start_login` | the page signs the player in | yes | no, `not_supported` |
 | `create_lobby`, `join_lobby`, `leave_lobby` | no | yes, as far as your copy of the library has them | no, `library_not_loaded` |
-| `send_action`, `send_chat`, `set_ready`, `kick`, `start_game`, `get_lobby_data` | the page sends them, but the answer does not reach Lua | **no, `not_supported`** | **no, `not_supported`** |
+| `send_action`, `send_chat`, `set_ready`, `kick`, `start_game`, `get_lobby_data` | yes, the page sends them | **no, `not_supported`** | **no, `not_supported`** |
 
 The lobby has no connection of its own on desktop and phones yet. A call that ends with `not_supported` sent nothing.
 
@@ -50,6 +50,27 @@ Put `blazium_api64.dll` or `libblazium_api.so` and your `game.blaze` next to the
 - `set_stat({ slug = "wins", value = 3 })`, `unlock_achievement({ slug = "first_win" })` and the other calls take the same names as the service.
 - `not_supported` means that the library has no such function, and `library_too_old` that your copy misses one.
 - Up to version 1.1.0 most of these calls failed with `library_not_loaded` although the library was there.
+
+### Answers in the browser
+
+The play page answers each call later. There, a call gives back `pending = true` and an `id`. Ask for the answer in `update` with `blazium.games.result(id)`; `blazium.lobby.result`, `blazium.ice.result` and `blazium.service.result` are the same function.
+
+```lua
+local answer = json.decode(blazium.games.ownership())
+if answer.ok and answer.data.pending then
+    self.ownership_call = answer.data.id
+end
+-- in update:
+local result = json.decode(blazium.games.result(self.ownership_call))
+if not (result.ok and result.data.pending) then
+    self.ownership_call = nil -- each answer is given once
+end
+```
+
+- On desktop and phones these calls answer at once, without `pending`. The check above fits both.
+- You do not have to ask. `track` and the other events go out in any case.
+- The consent window, `request_scoped_token` and `bug_report_result` work as before.
+- Up to version 1.1.3 the calls went out, but the game always got the error `TIMEOUT`.
 
 ## Scripted API
 
