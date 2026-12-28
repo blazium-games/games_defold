@@ -21,6 +21,8 @@ function load(origin, page) {
         stringToUTF8: (value, output) => { output.text = value; },
         UTF8ToString: value => value,
         _malloc: () => ({}),
+        stringToNewUTF8: value => value,
+        _free() {},
         XMLHttpRequest: class {
             open(method, url) { requests.push({ method, url }); }
             setRequestHeader() {}
@@ -118,4 +120,16 @@ test("each call of the page keeps its own answer until the game takes it or drop
     waiting[0].done('{"ok":true}');
     assert.equal(library.BlaziumGames_Result(first), 0);
     assert.equal(load("https://game.play.blazium.online").library.BlaziumGames_Start("time.now", "{}"), 0);
+});
+
+test("a refused chat reaches the listener alongside the raw reply", () => {
+    const events = [];
+    const page = { godotOnEvent(fn) { this.emit = fn; } };
+    const { library } = load("https://game.play.blazium.online", page);
+    library.BlaziumGames_Listen((name, json) => events.push([name, JSON.parse(json)]));
+    const raw = { id: "3", ok: false, err: { code: "CHAT_REJECTED", msg: "No chat" } };
+    const detail = { request_id: "3", code: raw.err.code, message: raw.err.msg };
+    page.emit("lobby.message", JSON.stringify(raw));
+    page.emit("lobby.chat_rejected", JSON.stringify(detail));
+    assert.deepEqual(events, [["lobby.message", raw], ["lobby.chat_rejected", detail]]);
 });

@@ -300,6 +300,27 @@ struct Game {
     }
 };
 
+void chat_refusal() {
+    Game game;
+    game.create();
+    game.lobby("send_chat", "{\"message\":\"hi\"}");
+    game.lobby("send_chat", "{\"message\":\"again\"}");
+    const std::string denial = R"({"id":"3","ok":false,"err":{"code":"CHAT_REJECTED","msg":"no \"chat\""},"payload":null})";
+    game.server(R"({"id":"4","ok":false,"err":{"code":"BUSY"}})");
+    game.server(denial);
+    expect(game.heard.size() == 3 && game.heard[1] == "lobby.message " + denial &&
+               game.heard[2] == R"(lobby.chat_rejected {"request_id":"3","code":"CHAT_REJECTED","message":"no \"chat\""})",
+           "one chat refusal in addition to the raw reply");
+    game.server(denial);
+    game.lobby("set_ready");
+    game.server(R"({"id":"5","ok":false,"err":{"code":"CHAT_REJECTED"}})");
+    game.lobby("send_chat", "{\"message\":\"hello\"}");
+    game.server(R"({"id":"6","ok":true})");
+    game.server(R"({"id":"6","ok":false,"err":{"code":"CHAT_REJECTED"}})");
+    expect(game.heard.size() == 7, "duplicates, non-chat replies and successes only deliver the raw message");
+    expect(game.pipe.up && game.lobby("is_open").data_json == "{\"open\":true}", "chat refusal keeps the lobby open");
+}
+
 void into_a_lobby() {
     Game game;
     expect(game.lobby("is_open").data_json == "{\"open\":false}", "closed at first");
@@ -528,6 +549,7 @@ void server_not_checked() {
 
 int main() {
     frames();
+    chat_refusal();
     into_a_lobby();
     what_goes_wrong();
     server_not_checked();
