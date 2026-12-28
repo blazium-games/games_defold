@@ -131,6 +131,7 @@ def main():
         settings.read_dict({
             "project": {"title": "Scripted API test", "version": "1.0.0", "dependencies#0": url},
             "bootstrap": {"main_collection": "/sapi/main.collectionc"},
+            "input": {"game_binding": "/blazium_games/bug_form/bug_form.input_bindingc"},
         })
         with (project / "game.project").open("w", encoding="utf-8") as output:
             settings.write(output)
