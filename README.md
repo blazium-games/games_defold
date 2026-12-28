@@ -24,7 +24,30 @@ function init(self)
 end
 ```
 
-Projects moving from an engine with Blazium built in should switch to the official editor and remove any old local copy of `blazium_games` before adding the dependency. Keep existing Lua calls. The API includes `blazium.games`, `blazium.lobby`, `blazium.ice`, `blazium.sapi`, `blazium.service` and `blazium.set_listener`.
+Projects moving from an engine with Blazium built in should switch to the official editor and remove any old local copy of `blazium_games` before adding the dependency. Keep existing Lua calls. The API includes `blazium.games`, `blazium.lobby`, `blazium.ice`, `blazium.sapi`, `blazium.service` and `blazium.set_listener`. Some of them work on HTML5 only, see below.
+
+### Not on desktop and phones yet
+
+These calls work on HTML5 only. On desktop and phones they send nothing, not even with the native library:
+
+- `blazium.sapi`: every call ends with the error `NETWORK`.
+- `send_action`, `send_chat`, `set_ready`, `kick`, `start_game` and `get_lobby_data` in `blazium.lobby`: nothing reaches the lobby, even when the call says `ok`.
+
+With the native library on Windows or Linux you can call the Scripted API yourself. Ask for a token and use Defold's `http.request`:
+
+```lua
+local token = json.decode(blazium.games.request_scoped_token({ audience = "sapi" }))
+if token.ok then
+    local headers = {
+        ["Authorization"] = "Bearer " .. token.data.token,
+        ["Content-Type"] = "application/json",
+        ["Idempotency-Key"] = "score-42-1", -- a new value for each write, the same one when you try it again
+    }
+    http.request("https://sapi.blazium.online/v1/GAME_UID/submit_score", "POST", function(self, id, response)
+        print(response.status, response.response)
+    end, headers, json.encode({ score = 1200 }))
+end
+```
 
 The extension uses the public Defold SDK. CI tests Defold 1.14.2. Analytics and guest bug reports use game and build identifiers. Desktop launcher features use the optional `blazium_api64.dll` or `libblazium_api.so` when available. On HTML5, the Blazium play page provides `window.Blazium` and the token endpoint. Scoped tokens stay on the current HTTPS game page under `play.blazium.online` or the current Discord activity proxy. A standalone browser page cannot supply player account features without that host.
 
@@ -32,7 +55,7 @@ When `blazium.games.request_scoped_token` succeeds, the token is `result.data.to
 
 ### Games with the native library
 
-Put `blazium_api64.dll` or `libblazium_api.so` and your `game.blaze` next to the game, then call `blazium.games.init()` once. After that the library signs the player in, keeps the session and gives the tokens. If `init` fails, the extension connects by itself, as in a game without the library.
+Put `blazium_api64.dll` or `libblazium_api.so` and your `game.blaze` next to the game, then call `blazium.games.init()` once. After that the library signs the player in, keeps the session and gives the tokens. Without the library, `start_login` does not work on desktop and phones.
 
 - `start_login()` returns at once. Call `is_signed_in()` about twice a second: `result.data.signed_in` says when it is done. Until then `result.data.login` has the `state` and the `login_url` to show.
 - `set_stat({ slug = "wins", value = 3 })`, `unlock_achievement({ slug = "first_win" })` and the other calls take the same names as the service.
