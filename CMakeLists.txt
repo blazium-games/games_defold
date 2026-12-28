@@ -6,7 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_library(blazium_games_core STATIC
   blazium_games/src/core/blazium_api.cpp
-  blazium_games/src/core/blazium_jpeg.cpp)
+  blazium_games/src/core/blazium_jpeg.cpp
+  blazium_games/src/core/blazium_ws.cpp)
 target_include_directories(blazium_games_core PUBLIC
   blazium_games/src)
 
@@ -20,6 +21,9 @@ target_link_libraries(blazium_core_tests PRIVATE blazium_games_core)
 
 add_executable(blazium_sapi_tests tests/test_sapi.cpp)
 target_link_libraries(blazium_sapi_tests PRIVATE blazium_games_core)
+
+add_executable(blazium_lobby_tests tests/test_lobby.cpp)
+target_link_libraries(blazium_lobby_tests PRIVATE blazium_games_core)
 
 add_executable(blazium_lua_bind_tests
   tests/test_lua_bind.cpp
@@ -51,6 +55,7 @@ endif()
 add_test(NAME portable COMMAND blazium_portable_tests)
 add_test(NAME core COMMAND blazium_core_tests)
 add_test(NAME sapi COMMAND blazium_sapi_tests)
+add_test(NAME lobby COMMAND blazium_lobby_tests)
 add_test(NAME lua_bind COMMAND blazium_lua_bind_tests)
 
 add_test(NAME html5_origins

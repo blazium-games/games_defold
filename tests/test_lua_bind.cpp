@@ -156,6 +156,68 @@ int main() {
         client.set_http(blazium::HttpStart());
     }
 
+    // blazium.set_listener keeps the function of the game.
+    {
+        static std::vector<std::string> heard;
+        static MockLuaValue other;
+        const auto set_listener = [&](std::vector<MockLuaValue> args) {
+            const MockLuaValue fn = *L.globals["blazium"].table->find("set_listener");
+            const auto stack = L.stack;
+            L.stack = std::move(args);
+            fn.fn(&L);
+            const std::string out = L.stack.back().str;
+            L.stack = stack;
+            return out;
+        };
+        const auto function = [](lua_CFunction fn) {
+            MockLuaValue v;
+            v.type = LUA_TFUNCTION;
+            v.fn = fn;
+            return v;
+        };
+        const auto first = function([](lua_State* S) {
+            heard.push_back(std::string("first ") + lua_tostring(S, 1) + " " + lua_tostring(S, 2) + " " + lua_tostring(S, 3));
+            return 0;
+        });
+        expect(set_listener({MockLuaValue::make_str("no function")}).find("BAD_REQUEST") != std::string::npos, "a listener is a function");
+        expect(set_listener({first}).find("\"ok\":true") != std::string::npos && mock_callbacks == 1, "the function is kept");
+        client.emit("focus.lost", "{}");
+        expect(heard.size() == 1 && heard[0] == "first self focus.lost {}", "it gets self, the event and its data");
+        client.emit_later("lobby.message", "{\"op\":\"chat\"}");
+        expect(heard.size() == 1, "a message of the page waits for the next frame");
+        client.update(1700000000000LL);
+        expect(heard.size() == 2 && heard[1] == "first self lobby.message {\"op\":\"chat\"}", "then it comes");
+        client.emit("no.such.event", "{}");
+        expect(heard.size() == 2, "unknown events do not come");
+
+        // A listener that replaces itself twice while it runs.
+        other = first;
+        const auto replacing = function([](lua_State* S) {
+            heard.push_back("replacing");
+            const MockLuaValue fn = *S->globals["blazium"].table->find("set_listener");
+            for (int i = 0; i < 2; ++i) {
+                S->stack = {other};
+                fn.fn(S);
+            }
+            return 0;
+        });
+        set_listener({replacing});
+        expect(mock_callbacks == 1, "one listener at a time");
+        client.emit("focus.gained", "{}");
+        client.emit("focus.lost", "{}");
+        expect(heard.size() == 4 && heard[2] == "replacing" && heard[3] == "first self focus.lost {}" && mock_callbacks == 1, "the new one goes on, nothing stays behind");
+
+        set_listener({MockLuaValue::make_nil()});
+        client.emit("focus.lost", "{}");
+        expect(heard.size() == 4 && mock_callbacks == 0, "nil takes it away");
+        set_listener({first});
+        BlaziumGames_SetRuntime(nullptr, nullptr, false);
+        expect(mock_callbacks == 0, "the end of the game takes it away");
+        expect(set_listener({first}).find("NO_HOST") != std::string::npos && mock_callbacks == 0, "no listener without the extension");
+        client.emit("focus.lost", "{}");
+        expect(heard.size() == 4, "and it is not called any more");
+    }
+
     // Browser requests are bound to the page supplied by the extension.
     struct TestPage : public blazium::Host {
         std::string target;

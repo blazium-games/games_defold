@@ -134,6 +134,22 @@ int main() {
     client.update(2600);
     expect(call("sapi", "result", "{\"id\":1}").data_json.find("\"status\":200") != std::string::npos, "the answer");
     expect(call("lobby", "send_action", "{}").code == "not_supported", "the lobby has no connection, also with the library");
+    {
+        // With a connection, the extension opens it and the library only gives the token.
+        struct Closed : blazium::LobbySocket {
+            bool open(const std::string&) override { return false; }
+            bool send(const std::string&) override { return false; }
+            bool next(blazium::SocketEvent&) override { return false; }
+            void close() override {}
+        } socket;
+        client.set_lobby_socket(&socket);
+        call("games", "configure_analytics", "{\"app_id\":\"g\"}");
+        sent.clear();
+        expect(call("lobby", "create_lobby", "{\"lobby_type\":\"duel\"}").data_json.find("\"pending\":true") != std::string::npos &&
+                   std::string(last()) == "RequestToken|lobby", "asks the library for a lobby token");
+        expect(sent.size() == 1 && sent[0].url == "https://api.blazium.online/api/v1/private/lobbies" && sent[0].authorization == "Bearer T", "and asks for the way in with it");
+        client.set_lobby_socket(nullptr);
+    }
     client.set_http(blazium::HttpStart());
 
     expect(call("games", "logout", "{}").ok && std::string(last()) == "Logout", "logout");

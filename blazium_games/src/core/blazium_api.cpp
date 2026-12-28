@@ -183,6 +183,8 @@ const char* kEvents[] = {
     "ready",
     "auth.changed",
     "lobby.credentials_invalidated",
+    "lobby.message",
+    "lobby.closed",
     "wallet.updated",
     "focus.gained",
     "focus.lost",
@@ -1350,6 +1352,8 @@ void Client::close_killed_run(int64_t now_sec) {
 }
 
 void Client::close(int64_t now_ms) {
+    drop_lobby(Result());
+    events_.clear();
     sapi_calls_.clear();
     if (!analytics_loaded_ || !session_active_) {
         return;
@@ -1676,6 +1680,12 @@ void Client::update(int64_t now_ms) {
         for (const auto& call : sapi_calls_) {
             step_sapi(*call, current_unix_ms(now_ms));
         }
+    }
+    step_lobby(current_unix_ms(now_ms));
+    for (size_t left = events_.size(); left > 0 && !events_.empty(); --left) {
+        const auto event = std::move(events_.front()); // the listener may call the extension
+        events_.pop_front();
+        emit(event.first, event.second);
     }
     if (!analytics_loaded_ || !http_) {
         return;
@@ -2362,8 +2372,19 @@ Result Client::connect_lobby(const CallInput& in) {
 
 void Client::emit(const std::string& event, const std::string& json) {
     if (listener_ && known_event(event)) {
-        listener_(event, json);
+        const auto listener = listener_; // it may replace itself
+        listener(event, json);
     }
+}
+
+void Client::emit_later(const std::string& event, const std::string& json) {
+    if (!listener_ || !known_event(event)) {
+        return;
+    }
+    if (events_.size() >= 256) {
+        events_.pop_front();
+    }
+    events_.emplace_back(event, json);
 }
 
 namespace {
@@ -3049,6 +3070,8 @@ std::string log_end(const std::string& log) {
     return log.substr(at);
 }
 
+} // namespace
+
 std::string base64(const std::string& in) {
     static const char* table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
@@ -3065,6 +3088,8 @@ std::string base64(const std::string& in) {
     }
     return out;
 }
+
+namespace {
 
 // Reads a PNG, JPEG or WebP. type stays "" and reason says why when it cannot be sent.
 std::string read_picture(const std::string& path, size_t most, std::string& type, std::string& reason) {
@@ -3537,6 +3562,7 @@ struct SapiCall {
     int page_id = 0;        // on HTML5 the page sends the call
     bool page_call = false; // a call of the page that is not for the Scripted API
     bool quiet = false;     // a call like track(), whose answer few games read
+    bool lobby = false;     // step_lobby() gives the answer
     HttpRequest request;
     std::string game;
     bool anonymous = false;
@@ -4006,7 +4032,7 @@ Result Client::start_sapi(const CallInput& in, Host* host) {
 
 // Takes an answer that arrived, then sends what is due: the call, a request for a token, or the next try.
 void Client::step_sapi(SapiCall& call, int64_t now_ms) {
-    if (call.done || call.page_id != 0) {
+    if (call.done || call.page_id != 0 || call.lobby) {
         return;
     }
     if (call.answer) {
@@ -4136,6 +4162,484 @@ Result Client::sapi_result(const CallInput& in, Host* host) {
     return fail("BAD_REQUEST", "there is no call with this id, or its answer was already given");
 }
 
+// ---- Lobby --------------------------------------------------------------------------------------------
+
+// Token, admission, socket, auth, then the first request. Open means that the lobby server knows the player.
+struct LobbyLink {
+    enum class Step { Token, Admit, Socket, Auth, Open };
+    struct Waiting {
+        std::string frame;
+        std::string op;
+        int64_t until_ms = 0;
+        std::shared_ptr<SapiCall> call;
+    };
+    Step step = Step::Token;
+    int account = 0;
+    int64_t until_ms = 0; // for all steps before Open together
+    std::string game;
+    std::string op; // the first request
+    std::string payload;
+    std::string wanted; // the lobby to join
+    std::shared_ptr<SapiCall> call;
+    std::shared_ptr<HttpAnswer> answer;
+    bool asked_again = false; // for a new token, after a 401
+    std::string ticket;       // lets one connection in, once
+    std::string auth_frame;
+    std::string lobby_id;
+    std::string peer_id;
+    int next_id = 1;
+    std::vector<Waiting> waiting;
+};
+
+namespace {
+
+constexpr int64_t kLobbyWaitMs = 20000;
+constexpr int kLobbyTimeoutSeconds = 10;
+
+bool enters_lobby(const std::string& op) { return op == "create_lobby" || op == "join_lobby"; }
+
+std::string first_characters(const std::string& text, size_t most) {
+    size_t at = 0;
+    while (at < text.size() && most > 0) {
+        --most;
+        ++at;
+        while (at < text.size() && (static_cast<unsigned char>(text[at]) & 0xC0) == 0x80) {
+            ++at;
+        }
+    }
+    return text.substr(0, at);
+}
+
+// Moves the end of a wait when the clock of the computer was set back.
+bool waited_too_long(int64_t& until_ms, int64_t now_ms) {
+    until_ms = std::min(until_ms, now_ms + kLobbyWaitMs);
+    return now_ms >= until_ms;
+}
+
+} // namespace
+
+void Client::set_lobby_socket(LobbySocket* socket) {
+    drop_lobby(fail("NETWORK", "the lobby connection was closed", true));
+    lobby_socket_ = socket;
+}
+
+// Ends the connection and every call that waits for it. With a reason, the listener of the game hears about it.
+void Client::drop_lobby(const Result& why, const std::string& reason) {
+    if (!link_) {
+        return;
+    }
+    const std::shared_ptr<LobbyLink> link = std::move(link_);
+    link_.reset();
+    if (lobby_socket_ != nullptr) {
+        lobby_socket_->close();
+    }
+    if (link->call && !link->call->done) {
+        link->call->finish(why);
+    }
+    for (const auto& waiting : link->waiting) {
+        waiting.call->finish(why);
+    }
+    if (!reason.empty() && link->step == LobbyLink::Step::Open) {
+        emit_later("lobby.closed", "{\"reason\":" + json_quote(reason) + ",\"lobby\":" + json_quote(link->lobby_id) + "}");
+    }
+}
+
+// Gives back the id of the request, or "" when it could not be sent.
+std::string Client::send_lobby(const std::string& op, const std::string& payload, int64_t now_ms) {
+    Envelope envelope;
+    envelope.id = std::to_string(link_->next_id++);
+    envelope.ts = now_ms;
+    envelope.layer = op == "game_action" ? "action" : op == "chat_lobby" ? "chat" : "data";
+    envelope.op = op;
+    envelope.lobby = link_->lobby_id;
+    envelope.payload_json = payload;
+    return lobby_socket_->send(encode_envelope(envelope)) ? envelope.id : "";
+}
+
+Result Client::start_lobby(const CallInput& in) {
+    const int64_t now_ms = current_unix_ms(in.now_ms);
+    const Result changed = fail("AUTH_REQUIRED", "the signed-in account changed", true);
+    if (link_ && link_->account != account_) {
+        drop_lobby(changed, "account_changed");
+    }
+    const bool open = link_ && link_->step == LobbyLink::Step::Open;
+    if (in.name == "current_lobby_id") {
+        return ok_data("{\"lobby_id\":" + json_quote(open ? link_->lobby_id : "") + "}");
+    }
+    if (in.name == "my_peer_id") {
+        return ok_data("{\"peer_id\":" + json_quote(open ? link_->peer_id : "") + "}");
+    }
+    if (in.name == "is_open") {
+        return ok_data(open ? "{\"open\":true}" : "{\"open\":false}");
+    }
+    if (in.name == "leave_lobby" || in.name == "forget_session") {
+        if (open && in.name == "leave_lobby" && !link_->lobby_id.empty()) {
+            send_lobby("leave_lobby", "{}", now_ms);
+        }
+        drop_lobby(fail("CANCELLED", "the game left the lobby"));
+        return ok_data("{}");
+    }
+
+    const std::string args = trim(in.args_json);
+    if (args.empty() || args[0] != '{' || !is_json(args)) {
+        return fail("BAD_REQUEST", "the arguments must be a table with names");
+    }
+    const auto pairs = parse_top_level_object(args);
+    const auto object = [&](const char* name) {
+        std::string raw;
+        return find_raw_field(pairs, name, raw) && raw[0] == '{' ? raw : std::string("{}");
+    };
+    const auto action = [&](const std::string& id, const std::string& params) {
+        return "{\"action_id\":" + json_quote(id) + ",\"params\":" + params + "}";
+    };
+
+    std::string op = in.name;
+    std::string payload = "{}";
+    std::string wanted;
+    std::string game = native_ready_ ? native_game_uid() : "";
+    if (game.empty()) {
+        game = game_uid();
+    }
+    if (op == "create_lobby" || op == "join_lobby") {
+        payload = "{\"game_uid\":" + json_quote(game);
+        if (op == "create_lobby") {
+            const std::string type = find_string_field(pairs, "lobby_type");
+            if (type.empty()) {
+                return fail("BAD_REQUEST", "lobby_type is required");
+            }
+            payload += ",\"lobby_type\":" + json_quote(type);
+        } else {
+            wanted = find_string_field(pairs, "lobby_id");
+            if (wanted.empty()) {
+                return fail("BAD_REQUEST", "lobby_id is required");
+            }
+            payload += ",\"lobby_id\":" + json_quote(wanted);
+        }
+        for (const char* name : {"name", "max_players", "password", "tags"}) {
+            std::string raw;
+            if (find_raw_field(pairs, name, raw) && raw != "null") {
+                payload += std::string(",\"") + name + "\":" + raw;
+            }
+        }
+        payload += "}";
+    } else if (op != "list_lobbies" && op != "subscribe_lobbies") {
+        // Everything else needs a lobby. The answer of the server comes to the listener, as in the browser.
+        if (!open || link_->lobby_id.empty()) {
+            return fail("NO_LOBBY", "join a lobby first");
+        }
+        if (op == "send_action") {
+            const std::string id = find_string_field(pairs, "action_id");
+            if (id.empty()) {
+                return fail("BAD_REQUEST", "action_id is required");
+            }
+            op = "game_action";
+            payload = action(id, object("params"));
+        } else if (op == "start_game") {
+            op = "game_action";
+            payload = action("start_game", object("params"));
+        } else if (op == "set_ready") {
+            bool ready = true;
+            find_bool_field(pairs, "ready", ready);
+            op = "game_action";
+            payload = action("ready", ready ? "{\"ready\":true}" : "{\"ready\":false}");
+        } else if (op == "kick") {
+            op = "game_action";
+            payload = action("kick", "{\"peer_id\":" + json_quote(find_string_field(pairs, "peer_id")) + "}");
+        } else if (op == "send_chat") {
+            op = "chat_lobby";
+            payload = "{\"message\":" + json_quote(first_characters(find_string_field(pairs, "message"), 256)) + ",\"meta\":" + object("meta") + "}";
+        } else if (op == "get_lobby_data") {
+            std::string keys;
+            if (!find_raw_field(pairs, "keys", keys) || keys[0] != '[') {
+                keys = "[\"public_data\",\"tags\"]";
+            }
+            op = "get_data";
+            payload = "{\"scope\":\"lobby\",\"lobby_id\":" + json_quote(link_->lobby_id) + ",\"keys\":" + keys + "}";
+        } else {
+            return fail("BAD_REQUEST", "unknown lobby action");
+        }
+        const std::string frame = send_lobby(op, payload, now_ms);
+        if (frame.empty()) {
+            return fail("NETWORK", "the lobby connection could not send", true);
+        }
+        return ok_data("{\"request_id\":" + json_quote(frame) + ",\"lobby\":" + json_quote(link_->lobby_id) + "}");
+    }
+
+    if (game.empty()) {
+        return fail("BAD_REQUEST", "the game uid is unknown: call configure_analytics with app_id");
+    }
+    if (!native_ready_ && connect_jwt_.empty()) {
+        return fail("AUTH_REQUIRED", "sign in to use lobbies");
+    }
+    if (link_ && !open) {
+        return fail("BUSY", "the game already enters a lobby", true);
+    }
+    if (!room_for_call(nullptr)) {
+        return fail("BUSY", "32 calls are still waiting for an answer", true);
+    }
+    auto call = std::make_shared<SapiCall>();
+    call->id = next_sapi_id_++;
+    call->lobby = true;
+    sapi_calls_.push_back(call);
+    const Result started = ok_data("{\"pending\":true,\"id\":" + std::to_string(call->id) + "}");
+    if (open && !enters_lobby(op)) {
+        const std::string frame = send_lobby(op, payload, now_ms);
+        if (frame.empty()) {
+            call->finish(fail("NETWORK", "the lobby connection could not send", true));
+        } else {
+            link_->waiting.push_back({frame, op, now_ms + kLobbyWaitMs, call});
+        }
+        return started;
+    }
+    // A ticket is for one lobby, so another lobby needs a new connection.
+    drop_lobby(fail("CANCELLED", "the game entered another lobby"));
+    link_ = std::make_shared<LobbyLink>();
+    link_->account = account_;
+    link_->until_ms = now_ms + kLobbyWaitMs;
+    link_->game = game;
+    link_->op = op;
+    link_->payload = payload;
+    link_->wanted = wanted;
+    link_->call = call;
+    ask_lobby_service(now_ms);
+    return started;
+}
+
+// Asks for a token when there is none, else for the way in.
+void Client::ask_lobby_service(int64_t now_ms) {
+    std::string token;
+    if (native_ready_) {
+        const Result given = native_token("lobby");
+        if (!given.ok) {
+            drop_lobby(given);
+            return;
+        }
+        token = field(given.data_json, "token");
+    } else {
+        tokens_.get("lobby " + link_->game, now_ms, token);
+    }
+    HttpRequest request;
+    request.method = "POST";
+    request.headers["Content-Type"] = "application/json";
+    request.headers["Accept"] = "application/json";
+    request.timeout_seconds = kLobbyTimeoutSeconds;
+    const std::string service = "https://api.blazium.online/api/v1/private/";
+    if (!token.empty()) {
+        link_->step = LobbyLink::Step::Admit;
+        request.url = service + "lobbies" + (link_->op == "create_lobby" ? "" : "/" + url_quote(link_->game) + "/join");
+        request.body = "{\"game_uid\":" + json_quote(link_->game);
+        if (link_->op == "create_lobby") {
+            request.body += ",\"lobby_type\":" + json_quote(find_string_field(parse_top_level_object(link_->payload), "lobby_type"));
+        } else if (!link_->wanted.empty()) {
+            request.body += ",\"lobby_id\":" + json_quote(link_->wanted);
+        }
+        request.body += "}";
+    } else if (native_ready_ || connect_jwt_.empty()) {
+        drop_lobby(fail("AUTH_REQUIRED", "there is no token for the lobby"));
+        return;
+    } else {
+        // The login itself never goes to the lobby.
+        link_->step = LobbyLink::Step::Token;
+        request.url = service + "games/" + url_quote(link_->game) + "/tokens";
+        request.body = "{\"audience\":\"lobby\"}";
+        token = connect_jwt_;
+    }
+    request.authorization = "Bearer " + token;
+    auto answer = std::make_shared<HttpAnswer>();
+    link_->answer = answer;
+    const bool started = http_ && http_(request, [answer](const HttpResponse& response) {
+        std::lock_guard<std::mutex> hold(answer->lock);
+        answer->response = response;
+        answer->there = true;
+    });
+    if (!started) {
+        drop_lobby(fail("NETWORK", "the request could not be started", true));
+    }
+}
+
+void Client::take_lobby_answer(int64_t now_ms) {
+    HttpResponse response;
+    {
+        std::lock_guard<std::mutex> hold(link_->answer->lock);
+        if (!link_->answer->there) {
+            return;
+        }
+        response = std::move(link_->answer->response);
+    }
+    link_->answer.reset();
+    const bool was_token = link_->step == LobbyLink::Step::Token;
+    if (response.status == 401 && !was_token && !link_->asked_again) {
+        // The token ran out early or was revoked. Ask for a new one, once.
+        link_->asked_again = true;
+        tokens_.forget();
+        if (native_ready_) {
+            native_forget_tokens();
+        }
+        ask_lobby_service(now_ms);
+        return;
+    }
+    if (response.status < 200 || response.status >= 300) {
+        drop_lobby(response.status == 0 ? fail("NETWORK", "the lobby could not be reached", true) : sapi_error(response.status, response.body));
+        return;
+    }
+    const auto body = parse_top_level_object(response.body);
+    std::string raw;
+    const auto data = find_raw_field(body, "data", raw) && raw[0] == '{' ? parse_top_level_object(raw) : body;
+    if (was_token) {
+        const std::string token = find_string_field(data, "token");
+        int64_t seconds = 0;
+        find_int64_field(data, "expires_in", seconds);
+        if (token.empty()) {
+            drop_lobby(fail("SERVER_ERROR", "the service gave no token", true));
+            return;
+        }
+        tokens_.put("lobby " + link_->game, token, seconds > 0 && seconds < 86400 ? static_cast<int>(seconds) : 600, now_ms);
+        ask_lobby_service(now_ms);
+        return;
+    }
+    link_->ticket = find_string_field(data, "ticket");
+    if (link_->ticket.empty()) {
+        drop_lobby(fail("SERVER_ERROR", "the lobby did not admit this player", true));
+        return;
+    }
+    link_->step = LobbyLink::Step::Socket;
+    if (!lobby_socket_->open("wss://lobby.blazium.online/")) {
+        drop_lobby(fail("NETWORK", "the lobby connection could not be opened", true));
+    }
+}
+
+void Client::step_lobby(int64_t now_ms) {
+    if (!link_) {
+        return;
+    }
+    if (link_->account != account_) {
+        drop_lobby(fail("AUTH_REQUIRED", "the signed-in account changed", true), "account_changed");
+        return;
+    }
+    const Result late = fail("NETWORK", "the lobby did not answer in time", true);
+    if (link_->step != LobbyLink::Step::Open && waited_too_long(link_->until_ms, now_ms)) {
+        drop_lobby(late);
+        return;
+    }
+    if (link_->answer) {
+        take_lobby_answer(now_ms);
+    }
+    SocketEvent event;
+    // Not more than 256 messages in one frame of the game.
+    for (int i = 0; i < 256 && link_ && link_->step >= LobbyLink::Step::Socket && lobby_socket_->next(event); ++i) {
+        if (event.kind == SocketEvent::Closed) {
+            drop_lobby(fail("NETWORK", "the lobby connection ended: " + event.text, true), "connection_lost");
+        } else if (event.kind == SocketEvent::Text) {
+            take_lobby_message(event.text, now_ms);
+        } else if (link_->step == LobbyLink::Step::Socket) {
+            link_->step = LobbyLink::Step::Auth;
+            const std::string user = native_ready_ ? field(native_player().data_json, "user_id") : token_user(connect_jwt_);
+            link_->auth_frame = send_lobby("auth", "{\"ticket\":" + json_quote(link_->ticket) + ",\"user_id\":" + json_quote(user) +
+                                                       ",\"game_uid\":" + json_quote(link_->game) + "}", now_ms);
+            link_->ticket.clear();
+            if (link_->auth_frame.empty()) {
+                drop_lobby(fail("NETWORK", "the lobby connection could not send", true));
+            }
+        }
+    }
+    if (!link_) {
+        return;
+    }
+    for (size_t i = 0; i < link_->waiting.size();) {
+        LobbyLink::Waiting& waiting = link_->waiting[i];
+        if (!waited_too_long(waiting.until_ms, now_ms)) {
+            ++i;
+            continue;
+        }
+        if (enters_lobby(waiting.op)) {
+            drop_lobby(late); // nobody knows whether the player is in the lobby
+            return;
+        }
+        waiting.call->finish(late);
+        link_->waiting.erase(link_->waiting.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+}
+
+void Client::take_lobby_message(const std::string& text, int64_t now_ms) {
+    if (text.empty() || text[0] != '{' || !is_json(text)) {
+        return;
+    }
+    const auto message = parse_top_level_object(text);
+    const std::string op = find_string_field(message, "op");
+    const std::string frame = find_string_field(message, "id");
+    std::string raw = "{}";
+    if (!find_raw_field(message, "payload", raw) || raw[0] != '{') {
+        raw = "{}";
+    }
+    const auto payload = parse_top_level_object(raw);
+    bool good = false;
+    const bool reply = find_bool_field(message, "ok", good);
+    Result refused;
+    if (reply && !good) {
+        std::string error;
+        find_raw_field(message, "err", error);
+        const auto detail = parse_top_level_object(error);
+        const std::string code = find_string_field(detail, "code");
+        const std::string why = find_string_field(detail, "msg");
+        refused = fail(code.empty() ? "SERVER_ERROR" : code, why.empty() ? "the lobby refused the request" : why);
+    }
+
+    if (link_->step == LobbyLink::Step::Auth) {
+        const bool answered = reply && frame == link_->auth_frame;
+        if (answered && !good) {
+            drop_lobby(refused);
+            return;
+        }
+        if (!answered && op != "authorized") {
+            return;
+        }
+        link_->peer_id = find_string_field(payload, "user_id");
+        link_->step = LobbyLink::Step::Open;
+        const std::string first = send_lobby(link_->op, link_->payload, now_ms);
+        if (first.empty()) {
+            drop_lobby(fail("NETWORK", "the lobby connection could not send", true));
+            return;
+        }
+        link_->waiting.push_back({first, link_->op, now_ms + kLobbyWaitMs, link_->call});
+        link_->call.reset();
+        link_->payload.clear(); // may hold the password of the lobby
+        return;
+    }
+
+    const std::string id = find_string_field(payload, "lobby_id");
+    if ((op == "joined_lobby" || op == "lobby_created") && !id.empty()) {
+        link_->lobby_id = id;
+    }
+    if (op == "authorized" && link_->peer_id.empty()) {
+        link_->peer_id = find_string_field(payload, "user_id");
+    }
+    emit_later("lobby.message", text);
+    const auto found = std::find_if(link_->waiting.begin(), link_->waiting.end(), [&](const LobbyLink::Waiting& one) { return one.frame == frame; });
+    if (!reply || found == link_->waiting.end()) {
+        return;
+    }
+    const LobbyLink::Waiting waiting = *found;
+    link_->waiting.erase(found);
+    if (!good) {
+        waiting.call->finish(refused);
+        if (enters_lobby(waiting.op)) {
+            drop_lobby(refused); // the ticket was for this one try
+        }
+        return;
+    }
+    if (enters_lobby(waiting.op)) {
+        link_->lobby_id = !id.empty() ? id : !link_->wanted.empty() ? link_->wanted : link_->lobby_id;
+    }
+    std::string out = "{\"pending\":false,\"id\":" + std::to_string(waiting.call->id) + ",\"request_id\":" + json_quote(frame) +
+                      ",\"lobby\":" + json_quote(link_->lobby_id);
+    for (const auto& pair : payload) {
+        if (pair.first != "pending" && pair.first != "id" && pair.first != "request_id" && pair.first != "lobby") {
+            out += "," + json_quote(pair.first) + ":" + pair.second;
+        }
+    }
+    waiting.call->finish(ok_data(out + "}"));
+}
+
 Result Client::call(const CallInput& in, Host* host) {
     const Spec* spec = find_spec(in.table, in.name);
     if (spec == nullptr) {
@@ -4167,6 +4671,9 @@ Result Client::call(const CallInput& in, Host* host) {
             return fail("NO_HOST", "window.Blazium is not available");
         }
         return start_sapi(in, host);
+    }
+    if (in.table == "lobby" && !in.web && lobby_socket_ != nullptr && http_) {
+        return start_lobby(in);
     }
     if (in.table == "service" && in.name == "call_service") {
         const std::string method = field(in.args_json, "method");
@@ -4328,7 +4835,10 @@ Result Client::call(const CallInput& in, Host* host) {
             const std::string before = connect_jwt_;
             const Result connected = connect_dispatch(in);
             if (connect_jwt_ != before) {
-                ++account_;
+                const std::string who = token_user(before);
+                if (who.empty() || who != token_user(connect_jwt_)) {
+                    ++account_; // a fresh session of the same player changes nothing
+                }
                 tokens_.forget();
             }
             if (connected.code != "unhandled") {

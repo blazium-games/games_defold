@@ -35,7 +35,8 @@ namespace {
 blazium::Client g_Client;
 
 void OnEvent(const char* name, const char* json) {
-    g_Client.emit(name ? name : "", json ? json : "{}");
+    // Not at once: the page may send this while a script of the game runs.
+    g_Client.emit_later(name ? name : "", json ? json : "{}");
 }
 
 class PageHost : public blazium::Host {
@@ -88,7 +89,13 @@ static dmExtension::Result Initialize(dmExtension::Params* params) {
     return dmExtension::RESULT_OK;
 }
 
+static dmExtension::Result Update(dmExtension::Params*) {
+    g_Client.update();
+    return dmExtension::RESULT_OK;
+}
+
 static dmExtension::Result Finalize(dmExtension::Params*) {
+    g_Client.close();
     BlaziumGames_WatchPicture(0);
     BlaziumGames_SetRuntime(0, 0, false);
     return dmExtension::RESULT_OK;
@@ -97,6 +104,7 @@ static dmExtension::Result Finalize(dmExtension::Params*) {
 static dmExtension::Result RegisterExtension(dmExtension::HExtension extension) {
     dmExtension::SetInitializeFn(extension, Initialize);
     BlaziumGames_RegisterPicture(extension);
+    dmExtension::SetUpdateFn(extension, Update);
     dmExtension::SetFinalizeFn(extension, Finalize);
     return dmExtension::RESULT_OK;
 }

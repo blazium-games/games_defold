@@ -72,6 +72,22 @@ end
 - The consent window, `request_scoped_token` and `bug_report_result` work as before.
 - Up to version 1.1.3 the calls went out, but the game always got the error `TIMEOUT`.
 
+### Events
+
+```lua
+blazium.set_listener(function(self, event, data)
+    if event == "lobby.message" then
+        local message = json.decode(data)
+        print(message.op)
+    end
+end)
+```
+
+- There is one listener for the game. A new one takes the place of the old one, and `set_listener(nil)` takes it away.
+- `data` is JSON text. The listener runs in the update of the extension, never in the middle of another script.
+- In the browser, the play page sends events such as `auth.changed`, `focus.lost`, `net.offline` and `lobby.message`.
+- Up to version 1.1.3 `set_listener` answered `ok`, but the function was never called.
+
 ## Scripted API
 
 `blazium.sapi.invoke` calls a [logic of your game](https://docs.blazium.games/scripted-api). It returns at once, on every platform. Ask for the answer in `update`:

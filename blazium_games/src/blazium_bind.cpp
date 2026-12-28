@@ -24,6 +24,42 @@ blazium::Host* g_Host = 0;
 bool g_Web = false;
 std::string g_Origin;
 
+dmScript::LuaCallbackInfo* g_Listener = 0;
+dmScript::LuaCallbackInfo* g_Running = 0; // the listener that runs now. It is destroyed when it returns, not before
+
+void DropListener() {
+    dmScript::LuaCallbackInfo* old = g_Listener;
+    g_Listener = 0;
+    if (old != 0 && old != g_Running) {
+        dmScript::DestroyCallback(old);
+    }
+    if (g_Client != 0) {
+        g_Client->set_listener({});
+    }
+}
+
+// Calls the function of the game with self, the name of the event and its data as JSON.
+void CallListener(const std::string& event, const std::string& json) {
+    if (g_Listener == 0 || g_Running != 0) {
+        return;
+    }
+    if (!dmScript::IsCallbackValid(g_Listener) || !dmScript::SetupCallback(g_Listener)) {
+        DropListener(); // its script is gone
+        return;
+    }
+    g_Running = g_Listener;
+    lua_State* L = dmScript::GetCallbackLuaContext(g_Running);
+    lua_pushstring(L, event.c_str());
+    lua_pushstring(L, json.c_str());
+    dmScript::PCall(L, 3, 0); // logs an error of the script
+    dmScript::LuaCallbackInfo* ran = g_Running;
+    g_Running = 0;
+    dmScript::TeardownCallback(ran);
+    if (ran != g_Listener) {
+        dmScript::DestroyCallback(ran);
+    }
+}
+
 std::string EscapeJsonString(const char* s, size_t len) {
     std::string out;
     out.reserve(len + 2);
@@ -237,6 +273,33 @@ int Dispatch(lua_State* L) {
     return PushResult(L, g_Client->call(input, g_Host));
 }
 
+// set_listener(function(self, event, data) ... end). nil takes the listener away.
+int SetListener(lua_State* L) {
+    const int type = lua_type(L, 1);
+    blazium::Result result;
+    if (g_Client == 0) {
+        result.code = "NO_HOST";
+        result.message = "blazium is not initialized";
+    } else if (type != LUA_TFUNCTION && type != LUA_TNIL && type != LUA_TNONE) {
+        result.code = "BAD_REQUEST";
+        result.message = "set_listener takes a function, or nil";
+    } else {
+        DropListener();
+        if (type == LUA_TFUNCTION) {
+            g_Listener = dmScript::CreateCallback(L, 1);
+        }
+        if (g_Listener != 0) {
+            g_Client->set_listener(CallListener);
+        }
+        result.ok = type != LUA_TFUNCTION || g_Listener != 0;
+        if (!result.ok) {
+            result.code = "BAD_REQUEST";
+            result.message = "call set_listener from a script";
+        }
+    }
+    return PushResult(L, result);
+}
+
 void RegisterTable(lua_State* L, const char* table) {
     lua_newtable(L);
     for (int i = 0; i < blazium::spec_count(); ++i) {
@@ -255,6 +318,9 @@ void RegisterTable(lua_State* L, const char* table) {
 } // namespace
 
 void BlaziumGames_SetRuntime(blazium::Client* client, blazium::Host* host, bool web, const char* page_origin) {
+    if (client != g_Client) {
+        DropListener();
+    }
     g_Client = client;
     g_Host = host;
     g_Web = web;
@@ -268,9 +334,7 @@ void BlaziumGames_Register(lua_State* L) {
     RegisterTable(L, "ice");
     RegisterTable(L, "sapi");
     RegisterTable(L, "service");
-    lua_pushstring(L, "blazium");
-    lua_pushstring(L, "set_listener");
-    lua_pushcclosure(L, Dispatch, 2);
+    lua_pushcclosure(L, SetListener, 0);
     lua_setfield(L, -2, "set_listener");
     lua_setglobal(L, "blazium");
 }

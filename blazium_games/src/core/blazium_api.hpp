@@ -9,7 +9,10 @@
 
 #pragma once
 
+#include "blazium_ws.hpp"
+
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -91,6 +94,17 @@ using HttpStart = std::function<bool(const HttpRequest&, std::function<void(cons
 // A platform socket. Return false when this build cannot open one; the client then uses HTTPS.
 using SocketSend = std::function<bool(const std::string& url, const std::string& protocols, const std::string& outbound, std::string& inbound)>;
 
+// One connection to the lobby. open() returns at once and may work on another thread; next() gives out what happened,
+// once. After close() nothing of the old connection comes any more, and open() may be called again.
+class LobbySocket {
+public:
+    virtual ~LobbySocket() = default;
+    virtual bool open(const std::string& url) = 0;
+    virtual bool send(const std::string& text) = 0;
+    virtual bool next(SocketEvent& out) = 0;
+    virtual void close() = 0;
+};
+
 int spec_count();
 const Spec& spec_at(int index);
 const Spec* find_spec(const std::string& table, const std::string& name);
@@ -127,6 +141,7 @@ struct SapiAttempt {
 SapiAttempt sapi_attempt(int status, int attempt, int max_retries, int original_status = 0);
 std::string new_idempotency_key();
 std::string new_random_hex32();
+std::string base64(const std::string& in);
 
 struct Envelope {
     int v = 1;
@@ -191,6 +206,9 @@ struct BugReport;
 // One call that is answered later, from its start until the game took the answer.
 struct SapiCall;
 
+// The way into the lobby and the connection to it.
+struct LobbyLink;
+
 struct BugText {
     std::string message;
     std::string version;
@@ -219,6 +237,8 @@ public:
     void set_listener(std::function<void(const std::string&, const std::string&)> listener);
     void set_socket(SocketSend socket);
     void set_http(HttpStart http);
+    // Not owned. nullptr: this platform has no connection to the lobby.
+    void set_lobby_socket(LobbySocket* socket);
     // Gets one line for each event in test mode. The bool is true for a warning.
     void set_log(std::function<void(bool, const std::string&)> log);
     // A debug engine is what the Defold editor runs. Its events are tests, unless configure_analytics says otherwise.
@@ -233,11 +253,20 @@ public:
     void set_storage_dir(const std::string& dir);
     std::string storage_dir() const { return storage_dir_; }
     void emit(const std::string& event, const std::string& json);
+    // Like emit, but the listener is called in the next update().
+    void emit_later(const std::string& event, const std::string& json);
     static bool known_event(const std::string& event);
 
 private:
     Result connect_dispatch(const CallInput& in);
     Result connect_lobby(const CallInput& in);
+    Result start_lobby(const CallInput& in);
+    void step_lobby(int64_t now_ms);
+    void ask_lobby_service(int64_t now_ms);
+    void take_lobby_answer(int64_t now_ms);
+    void take_lobby_message(const std::string& text, int64_t now_ms);
+    std::string send_lobby(const std::string& op, const std::string& payload, int64_t now_ms);
+    void drop_lobby(const Result& why, const std::string& reason = "");
     Result analytics_dispatch(const CallInput& in);
     Result report_bug(const CallInput& in, Host* host);
     Result bug_report_result(Host* host);
@@ -313,6 +342,9 @@ private:
     int picture_height_ = 0;
     bool native_ready_ = false;
     SocketSend socket_;
+    LobbySocket* lobby_socket_ = nullptr;
+    std::shared_ptr<LobbyLink> link_;
+    std::deque<std::pair<std::string, std::string>> events_;
     TokenCache tokens_;
     LobbySession lobby_;
     std::function<void(const std::string&, const std::string&)> listener_;
