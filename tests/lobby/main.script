@@ -44,12 +44,17 @@ function init(self)
     assert(json.decode(blazium.lobby.send_action({ action_id = "move" })).error.code == "NO_LOBBY")
     blazium.games.restore_session({ token = "login-1", game_uid = game })
     blazium.set_listener(heard)
+    local silent = io.open("silent-lobby", "r")
+    if silent then
+        silent:close()
+        self.silent = true
+    end
     self.step = 0
     start(self)
 end
 
 function update(self, dt)
-    if sys.get_config("test.silent") == "1" then
+    if self.silent then
         local accepted = io.open("lobby-accepted", "r")
         if accepted then
             accepted:close()

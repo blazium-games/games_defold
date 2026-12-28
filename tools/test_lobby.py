@@ -166,8 +166,9 @@ def check_silent_lobby(engine, project, context, tmp, first_run):
             accepted.set()
             release.wait(10)
 
+    (project / "silent-lobby").touch()
     context.sni_callback = pause_lobby
-    with subprocess.Popen([str(engine), "build/default/game.projectc", "--config=test.silent=1"],
+    with subprocess.Popen([str(engine), "build/default/game.projectc"],
                           cwd=project, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           env={**os.environ, "BLAZIUM_STORAGE_DIR": tmp}) as game:
         try:
