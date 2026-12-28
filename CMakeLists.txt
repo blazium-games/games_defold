@@ -18,6 +18,9 @@ target_link_libraries(blazium_portable_tests PRIVATE blazium_games_core)
 add_executable(blazium_core_tests tests/test_core.cpp)
 target_link_libraries(blazium_core_tests PRIVATE blazium_games_core)
 
+add_executable(blazium_sapi_tests tests/test_sapi.cpp)
+target_link_libraries(blazium_sapi_tests PRIVATE blazium_games_core)
+
 add_executable(blazium_lua_bind_tests
   tests/test_lua_bind.cpp
   blazium_games/src/blazium_bind.cpp)
@@ -47,6 +50,7 @@ if(NOT WIN32)
 endif()
 add_test(NAME portable COMMAND blazium_portable_tests)
 add_test(NAME core COMMAND blazium_core_tests)
+add_test(NAME sapi COMMAND blazium_sapi_tests)
 add_test(NAME lua_bind COMMAND blazium_lua_bind_tests)
 
 add_test(NAME html5_origins

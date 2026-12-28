@@ -34,6 +34,10 @@ public:
         result.data_json = std::string("{\"method\":\"") + method + "\"}";
         return result;
     }
+    int godot_start(const std::string& method, const std::string&) override {
+        last_method = method;
+        return method == "sapi.call" ? 1 : 0;
+    }
     blazium::Result post_token(const std::string& url, const std::string& audience) override {
         last_url = url;
         last_audience = audience;
@@ -69,40 +73,7 @@ int main() {
     cache.forget();
     expect(!cache.get("sapi", 1'000, token), "forget drops tokens");
 
-    int sends = 0;
-    blazium::Client client([&](const blazium::HttpRequest& request) {
-        ++sends;
-        blazium::HttpResponse response;
-        expect(!request.idempotency_key.empty(), "sapi retry keeps an idempotency key");
-        response.status = sends < 3 ? 503 : 200;
-        response.body = "{\"ok\":true}";
-        return response;
-    });
-    blazium::CallInput sapi;
-    sapi.table = "sapi";
-    sapi.name = "invoke";
-    sapi.args_json = "{\"logic\":\"daily\"}";
-    const blazium::Result sapi_result = client.call(sapi, nullptr);
-    expect(sapi_result.ok, "sapi retries until success");
-    expect(sends == 3, "sapi uses three attempts");
-    const blazium::SapiAttempt stop = blazium::sapi_attempt(400, 0, 3);
-    expect(!stop.retry, "client errors are not retried");
-    const int answers[][3] = {{503, 0, 4}, {504, 503, 4}, {504, 0, 1}, {504, 504, 1}, {500, 0, 1}, {502, 0, 1}};
-    for (const auto& answer : answers) {
-        std::vector<std::string> keys;
-        blazium::Client refused([&](const blazium::HttpRequest& request) {
-            keys.push_back(request.idempotency_key);
-            blazium::HttpResponse response;
-            response.status = answer[0];
-            response.original_status = answer[1];
-            return response;
-        });
-        expect(!refused.call(sapi, nullptr).ok, "a refused sapi call fails");
-        expect(static_cast<int>(keys.size()) == answer[2], "only a 503, also as a replaced 504, is sent again");
-        for (const std::string& key : keys) {
-            expect(key == keys.front(), "every try has the same key");
-        }
-    }
+    blazium::Client client; // test_sapi.cpp has the tests for the Scripted API
 
     std::string sent;
     blazium::LobbySession session([&](const std::string& frame) { sent = frame; });
@@ -127,7 +98,9 @@ int main() {
     expect(client.call(web, &host).ok && host.last_method == "lifecycle.ready", "lifecycle ready");
     web.table = "sapi";
     web.name = "invoke";
+    web.args_json = "{\"logic\":\"daily\"}";
     expect(client.call(web, &host).ok && host.last_method == "sapi.call", "sapi.call");
+    web.args_json = "{}";
     web.table = "service";
     web.name = "lobby_token";
     expect(client.call(web, &host).ok && host.last_method == "lobby.token", "lobby.token");
@@ -203,7 +176,7 @@ int main() {
     desktop.name = "send_action";
     desktop.args_json = "{\"action_id\":\"move\"}";
     desktop.now_ms = 9;
-    expect(client.call(desktop, nullptr).ok, "desktop lobby action encodes a frame");
+    expect(client.call(desktop, nullptr).code == "not_supported", "a lobby action without a connection does not say ok");
 
     std::string login_url;
     blazium::Client offline([&](const blazium::HttpRequest& request) {

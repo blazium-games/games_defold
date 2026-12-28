@@ -171,6 +171,9 @@ std::string EncodeLuaArgs(lua_State* L, const char* name) {
     if (t1 == LUA_TBOOLEAN && name != 0 && std::strcmp(name, "set_consent") == 0) {
         return lua_toboolean(L, 1) ? "{\"analytics\":true}" : "{\"analytics\":false}";
     }
+    if (t1 == LUA_TNUMBER && name != 0 && std::strcmp(name, "result") == 0) {
+        return std::string("{\"id\":") + LuaValueToJson(L, 1, 0) + "}";
+    }
     if (t1 == LUA_TNUMBER && name != 0 &&
         (std::strcmp(name, "boot_ok") == 0 || std::strcmp(name, "first_input") == 0)) {
         const double v = lua_tonumber(L, 1);

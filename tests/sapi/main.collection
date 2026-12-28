@@ -1,0 +1,9 @@
+name: "main"
+embedded_instances {
+  id: "game"
+  data: "components { id: \"script\" component: \"/sapi/main.script\" }"
+}
+embedded_instances {
+  id: "sample"
+  data: "components { id: \"script\" component: \"/example/scripted_api.script\" }"
+}

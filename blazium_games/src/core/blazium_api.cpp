@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -158,6 +159,7 @@ constexpr Spec kSpecs[] = {
     {"sapi", "invoke", WebPolicy::Call, "sapi.call"},
     {"sapi", "call_logic", WebPolicy::Call, "sapi.call"},
     {"sapi", "get_public_config", WebPolicy::Call, "sapi.call"},
+    {"sapi", "result", WebPolicy::Local, ""},
     {"service", "is_web_bridged", WebPolicy::Local, ""},
     {"service", "is_initialized", WebPolicy::Local, ""},
     {"service", "server_now", WebPolicy::Call, "time.now"},
@@ -218,7 +220,7 @@ const char* kRequired[] = {
     "lobby.leave_lobby", "lobby.forget_session",
     "ice.set_ice_enabled", "ice.cancel_ice_hold", "ice.forget_session", "ice.hold_ice", "ice.note_lobby",
     "ice.fetch_ice", "ice.signal_url", "ice.user_from_jwt", "ice.player_id",
-    "sapi.invoke", "sapi.call_logic", "sapi.get_public_config",
+    "sapi.invoke", "sapi.call_logic", "sapi.get_public_config", "sapi.result",
     "service.is_web_bridged", "service.is_initialized", "service.server_now", "service.prompt_sign_in",
     "service.gameplay_start", "service.gameplay_stop", "service.game_ready", "service.call_service",
     "service.lobby_token", "service.ice_servers", "service.handle_event", "service.parse_launch_context",
@@ -730,7 +732,8 @@ std::string Result::json() const {
         return std::string("{\"ok\":true,\"data\":") + data_json + "}";
     }
     return std::string("{\"ok\":false,\"error\":{\"code\":\"") + json_escape(code) + "\",\"message\":\"" +
-           json_escape(message) + "\",\"retryable\":" + (retryable ? "true" : "false") + "}}";
+           json_escape(message) + "\",\"retryable\":" + (retryable ? "true" : "false") +
+           (key.empty() ? "" : ",\"key\":" + json_quote(key)) + (status == 0 ? "" : ",\"status\":" + std::to_string(status)) + "}}";
 }
 
 int spec_count() { return static_cast<int>(sizeof(kSpecs) / sizeof(kSpecs[0])); }
@@ -816,7 +819,7 @@ SapiAttempt sapi_attempt(int status, int attempt, int max_retries, int original_
     const bool retryable = status == 429 || status == 503 || (status == 504 && original_status == 503) || status == 0;
     out.retry = retryable && attempt < max_retries;
     out.send = attempt == 0 || out.retry;
-    out.delay_ms = out.retry ? (200 * (1 << attempt)) : 0;
+    out.delay_ms = out.retry ? (500 * (1 << attempt)) : 0; // as in our other SDKs
     if (attempt > 0 && !retryable) {
         out.send = false;
     }
@@ -927,7 +930,7 @@ bool Client::known_event(const std::string& event) {
 }
 
 Client::Client(HttpSend send)
-    : send_(std::move(send)), lobby_([](const std::string&) {}) {
+    : send_(std::move(send)), can_wait_(static_cast<bool>(send_)), lobby_([](const std::string&) {}) {
     if (!send_) {
         send_ = [](const HttpRequest& request) {
             HttpResponse response;
@@ -1342,6 +1345,7 @@ void Client::close_killed_run(int64_t now_sec) {
 }
 
 void Client::close(int64_t now_ms) {
+    sapi_calls_.clear();
     if (!analytics_loaded_ || !session_active_) {
         return;
     }
@@ -1653,6 +1657,9 @@ void Client::take_batch_answer(int64_t now_ms) {
 // Called for each frame of a desktop or phone game. Sends waiting events once a minute, and at once in test mode.
 namespace {
 void native_run_callbacks();
+std::string native_game_uid();
+void native_forget_tokens();
+Result native_token(const std::string& audience);
 }
 
 void Client::update(int64_t now_ms) {
@@ -1661,6 +1668,9 @@ void Client::update(int64_t now_ms) {
     }
     if (http_) {
         send_saved_bugs(current_unix_ms(now_ms));
+        for (const auto& call : sapi_calls_) {
+            step_sapi(*call, current_unix_ms(now_ms));
+        }
     }
     if (!analytics_loaded_ || !http_) {
         return;
@@ -2337,6 +2347,9 @@ Result Client::connect_lobby(const CallInput& in) {
             sent = socket_("wss://lobby.blazium.online/", "", frame, inbound);
         }
     }
+    if (!sent) {
+        return fail("NETWORK", "the lobby could not be reached", true);
+    }
     return ok_data(std::string("{\"ticket\":\"") + json_escape(ticket) + "\",\"lobby\":\"" + json_escape(lobby_id) +
                    "\",\"frame\":\"" + json_escape(frame) + "\",\"socket\":" + (sent ? "true" : "false") + "}");
 #endif
@@ -2618,6 +2631,20 @@ void native_run_callbacks() {
     }
 }
 
+std::string native_game_uid() {
+    auto fn = reinterpret_cast<const char* (*)()>(native_symbol("BlaziumAPI_IBlaziumUser_GetGameUid"));
+    const char* text = fn ? fn() : nullptr;
+    return text ? text : "";
+}
+
+void native_forget_tokens() {
+    if (auto fn = reinterpret_cast<void (*)()>(native_symbol("BlaziumAPI_ForgetTokens"))) {
+        fn();
+    }
+}
+
+const char* const kNeedsLibrary = "without the blazium_api library this works on HTML5 only";
+
 } // namespace
 
 Result Client::connect_dispatch(const CallInput& in) {
@@ -2643,6 +2670,10 @@ Result Client::connect_dispatch(const CallInput& in) {
         request.authorization = "Bearer " + connect_jwt_;
         return send_(request);
     };
+    if (start && !can_wait_ && !socket_) {
+        // Nothing here can carry the sign-in. With the library, call_native says that init is missing.
+        return native_symbol("BlaziumAPI_InitFlat") == nullptr ? fail("not_supported", kNeedsLibrary) : skip;
+    }
     if (start) {
         connect_game_uid_ = field(in.args_json, "game_uid");
         if (socket_) {
@@ -2704,7 +2735,15 @@ Result Client::connect_dispatch(const CallInput& in) {
         return ok_data(std::string("{\"jwt\":\"") + connect_jwt_ + "\"}");
     }
     if (in.table == "games" && in.name == "logout") {
-        bearer("POST", "https://api.blazium.online/api/v1/private/logout", "");
+        if (http_) {
+            HttpRequest leave;
+            leave.method = "POST";
+            leave.url = "https://api.blazium.online/api/v1/private/logout";
+            leave.authorization = "Bearer " + connect_jwt_;
+            http_(leave, [](const HttpResponse&) {});
+        } else {
+            bearer("POST", "https://api.blazium.online/api/v1/private/logout", "");
+        }
         connect_jwt_.clear();
         return ok_data("{}");
     }
@@ -2715,6 +2754,9 @@ Result Client::connect_dispatch(const CallInput& in) {
         }
         if (game.empty()) {
             return fail("BAD_REQUEST", "game_uid is required");
+        }
+        if (!can_wait_) {
+            return fail("not_supported", kNeedsLibrary);
         }
         HttpRequest request;
         request.method = "POST";
@@ -2770,6 +2812,9 @@ Result Client::connect_dispatch(const CallInput& in) {
     } else {
         return skip;
     }
+    if (!can_wait_) {
+        return fail("not_supported", kNeedsLibrary);
+    }
     const HttpResponse response = bearer(method, url, body);
     if (in.name == "refresh_session") {
         const std::string next = field(response.body, "jwt");
@@ -2807,7 +2852,14 @@ Result page_answer(const std::string& text) {
     }
     bool retryable = false;
     find_bool_field(detail, "retryable", retryable);
-    return fail(code.empty() ? "NO_HOST" : code, message, retryable);
+    Result out = fail(code.empty() ? "NO_HOST" : code, message, retryable);
+    std::string more;
+    int64_t status = 0;
+    find_raw_field(detail, "details", more);
+    find_int64_field(parse_top_level_object(more), "status", status);
+    out.key = find_string_field(parse_top_level_object(more), "key");
+    out.status = static_cast<int>(status);
+    return out;
 }
 
 namespace {
@@ -3465,6 +3517,552 @@ Result Client::bug_report_result(Host* host) {
     return ok_data(bug_->json());
 }
 
+// ---- Scripted API ------------------------------------------------------------------------------------
+
+// The answer to one request. A network thread writes it, update() takes it.
+struct HttpAnswer {
+    std::mutex lock;
+    bool there = false;
+    HttpResponse response;
+};
+
+// One call from invoke() until result() gave its answer to the game.
+struct SapiCall {
+    int id = 0;
+    int page_id = 0; // on HTML5 the page sends the call
+    HttpRequest request;
+    std::string game;
+    bool anonymous = false;
+    bool asked_again = false; // for a new token, after a 401
+    int account = 0;
+    int attempt = 0;
+    int64_t next_try_ms = 0;
+    bool asking_token = false;
+    std::shared_ptr<HttpAnswer> answer; // while a request is on its way
+    bool done = false;
+    Result result;
+
+    void finish(const Result& end) {
+        result = end;
+        done = true;
+    }
+};
+
+namespace {
+
+constexpr size_t kMaxSapiCalls = 32;
+constexpr size_t kMaxSapiBody = 64 * 1024;
+constexpr int kSapiRetries = 3;
+constexpr int kSapiTimeoutSeconds = 15;
+constexpr int64_t kMaxSapiWaitMs = 8000;
+
+// Whether text is one JSON value. The answer of a script goes into the JSON for Lua, so it has to be checked.
+struct JsonCheck {
+    const std::string& text;
+    size_t at = 0;
+
+    void space() {
+        while (at < text.size() && std::strchr(" \t\r\n", text[at]) != nullptr && text[at] != 0) {
+            ++at;
+        }
+    }
+    bool take(char c) {
+        if (at < text.size() && text[at] == c) {
+            ++at;
+            return true;
+        }
+        return false;
+    }
+    bool digits() {
+        const size_t start = at;
+        while (at < text.size() && text[at] >= '0' && text[at] <= '9') {
+            ++at;
+        }
+        return at > start;
+    }
+    bool string() {
+        if (!take('"')) {
+            return false;
+        }
+        while (at < text.size()) {
+            const unsigned char c = static_cast<unsigned char>(text[at++]);
+            if (c == '"') {
+                return true;
+            }
+            if (c < 0x20) {
+                return false;
+            }
+            if (c == '\\') {
+                const char e = at < text.size() ? text[at++] : 0;
+                if (e == 'u') {
+                    for (int i = 0; i < 4; ++i, ++at) {
+                        if (at >= text.size() || !std::isxdigit(static_cast<unsigned char>(text[at]))) {
+                            return false;
+                        }
+                    }
+                } else if (e == 0 || std::strchr("\"\\/bfnrt", e) == nullptr) {
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+    bool number() {
+        take('-');
+        if (!take('0') && !digits()) {
+            return false;
+        }
+        if (take('.') && !digits()) {
+            return false;
+        }
+        if (take('e') || take('E')) {
+            if (!take('+')) {
+                take('-');
+            }
+            return digits();
+        }
+        return true;
+    }
+    bool value(int depth) {
+        space();
+        if (at >= text.size() || depth > 64) {
+            return false;
+        }
+        bool good = false;
+        const char c = text[at];
+        if (c == '{' || c == '[') {
+            const char end = c == '{' ? '}' : ']';
+            ++at;
+            space();
+            good = take(end);
+            while (!good) {
+                if (c == '{') {
+                    space();
+                    if (!string()) {
+                        return false;
+                    }
+                    space();
+                    if (!take(':')) {
+                        return false;
+                    }
+                }
+                if (!value(depth + 1)) {
+                    return false;
+                }
+                good = take(end);
+                if (!good && !take(',')) {
+                    return false;
+                }
+            }
+        } else if (c == '"') {
+            good = string();
+        } else if (c == 't' || c == 'f' || c == 'n') {
+            for (const char* word : {"true", "false", "null"}) {
+                if (text.compare(at, std::strlen(word), word) == 0) {
+                    at += std::strlen(word);
+                    good = true;
+                    break;
+                }
+            }
+        } else {
+            good = number();
+        }
+        space();
+        return good;
+    }
+};
+
+bool is_json(const std::string& text) {
+    JsonCheck check{text};
+    return check.value(0) && check.at == text.size();
+}
+
+std::string url_quote(const std::string& text) {
+    std::string out;
+    for (unsigned char c : text) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out += static_cast<char>(c);
+        } else {
+            char hex[4];
+            std::snprintf(hex, sizeof(hex), "%%%02X", c);
+            out += hex;
+        }
+    }
+    return out;
+}
+
+// For a value in a header: short, visible ASCII.
+bool header_word(const std::string& text) {
+    if (text.empty() || text.size() > 64) {
+        return false;
+    }
+    for (unsigned char c : text) {
+        if (c <= 0x20 || c >= 0x7F) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The codes are those of the browser SDK, so a game needs one set of codes for all platforms.
+Result sapi_error(int status, const std::string& body) {
+    if (status == 0) {
+        return fail("NETWORK", "the Scripted API could not be reached", true);
+    }
+    std::string error;
+    find_raw_field(parse_top_level_object(body), "error", error);
+    const auto detail = parse_top_level_object(error);
+    std::string message = find_string_field(detail, "message");
+    Result out = fail("BAD_REQUEST", message.empty() ? "the call was refused" : message);
+    out.status = status;
+    out.key = find_string_field(detail, "key");
+    if (out.key.empty()) {
+        out.key = "http_" + std::to_string(status);
+    }
+    const std::string parts = "_" + out.key + "_";
+    if (parts.find("_off_") != std::string::npos || parts.find("_disabled_") != std::string::npos) {
+        out.code = "FEATURE_OFF";
+    } else if (status == 401 || status == 403) {
+        out.code = "AUTH_REQUIRED";
+    } else if (status == 429) {
+        out.code = "RATE_LIMITED";
+        out.retryable = true;
+    } else if (status >= 500) {
+        out.code = "SERVER_ERROR";
+        out.retryable = true;
+    }
+    return out;
+}
+
+Result sapi_success(int id, int status, const std::string& body) {
+    return ok_data("{\"pending\":false,\"id\":" + std::to_string(id) + ",\"status\":" + std::to_string(status) +
+                   ",\"body\":" + (is_json(body) ? body : json_quote(body)) + "}");
+}
+
+} // namespace
+
+void read_header(HttpResponse& response, const char* line, size_t size) {
+    const std::string text(line ? line : "", line ? size : 0);
+    const auto colon = text.find(':');
+    if (colon == std::string::npos) {
+        return;
+    }
+    const std::string name = to_lower(trim(text.substr(0, colon)));
+    if (name != "retry-after" && name != "x-do-orig-status") {
+        return;
+    }
+    // Retry-After can also be a date. Then the usual waiting time counts.
+    const std::string value = trim(text.substr(colon + 1));
+    char* end = nullptr;
+    const double number = std::strtod(value.c_str(), &end);
+    if (value.empty() || *end != 0 || !(number > 0 && number < 100000)) {
+        return;
+    }
+    (name == "retry-after" ? response.retry_after_seconds : response.original_status) = static_cast<int>(std::ceil(number));
+}
+
+// Checks the arguments of the game and writes the request. The keys are those of the browser SDK's sapi.call.
+Result Client::sapi_request(const std::string& args_json, SapiCall& call) const {
+    const auto args = parse_top_level_object(args_json);
+    const std::string logic = find_string_field(args, "logic");
+    if (logic.empty() || logic.size() > 64 || logic.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos) {
+        return fail("BAD_REQUEST", "logic names are lowercase letters, digits, _ and -");
+    }
+    call.game = find_string_field(args, "game_uid");
+    if (call.game.empty()) {
+        call.game = native_ready_ ? native_game_uid() : "";
+    }
+    if (call.game.empty()) {
+        call.game = game_uid();
+    }
+    if (call.game.empty()) {
+        return fail("BAD_REQUEST", "the game uid is unknown: call configure_analytics with app_id, or give game_uid");
+    }
+    HttpRequest& request = call.request;
+    request.method = to_upper(find_string_field(args, "method"));
+    if (request.method.empty()) {
+        request.method = "POST";
+    }
+    if (request.method != "GET" && request.method != "POST" && request.method != "PUT" && request.method != "PATCH" && request.method != "DELETE") {
+        return fail("BAD_REQUEST", "method must be GET, POST, PUT, PATCH or DELETE");
+    }
+    const bool with_body = request.method != "GET" && request.method != "DELETE";
+    std::string raw_query;
+    std::string raw_body;
+    std::string action;
+    const bool has_action = find_raw_field(args, "action", action) && action != "null";
+    if (find_raw_field(args, "query", raw_query) && raw_query != "null" && raw_query[0] != '{') {
+        return fail("BAD_REQUEST", "query must be a table with names");
+    }
+    if (find_raw_field(args, "body", raw_body) && raw_body != "null" && raw_body[0] != '{') {
+        return fail("BAD_REQUEST", "body must be a table with names");
+    }
+    auto query = parse_top_level_object(raw_query);
+    const auto body = parse_top_level_object(raw_body);
+    if (!with_body && !body.empty()) {
+        return fail("BAD_REQUEST", request.method + " sends no body, use query");
+    }
+    std::string unused;
+    if (!with_body && has_action && !find_raw_field(query, "action", unused)) {
+        query.emplace_back("action", action);
+    }
+    request.url = "https://sapi.blazium.online/v1/" + url_quote(call.game) + "/" + logic;
+    char mark = '?';
+    for (const auto& pair : query) {
+        if (pair.second != "null") {
+            request.url += mark + url_quote(pair.first) + "=" + url_quote(unquote_json_string(pair.second));
+            mark = '&';
+        }
+    }
+    if (with_body) {
+        request.body = "{";
+        for (const auto& pair : body) {
+            if (!has_action || pair.first != "action") {
+                request.body += (request.body.size() > 1 ? "," : "") + json_quote(pair.first) + ":" + pair.second;
+            }
+        }
+        if (has_action) {
+            request.body += (request.body.size() > 1 ? ",\"action\":" : "\"action\":") + action;
+        }
+        request.body += "}";
+        if (request.body.size() > kMaxSapiBody) {
+            Result large = fail("BAD_REQUEST", "the request body is larger than 64 KiB");
+            large.key = "body_too_large";
+            return large;
+        }
+        if (!is_json(request.body)) {
+            return fail("BAD_REQUEST", "body is not valid JSON");
+        }
+    }
+    std::string channel = to_lower(trim(find_string_field(args, "channel")));
+    if (channel.empty()) {
+        channel = "stable";
+    }
+    if (!header_word(channel)) {
+        return fail("BAD_REQUEST", "this is not a channel name");
+    }
+    std::string build = trim(find_string_field(args, "build_id"));
+    if (build.empty()) {
+        build = build_id_;
+    }
+    request.headers["Content-Type"] = "application/json";
+    request.headers["Accept"] = "application/json";
+    request.headers["X-Blazium-Channel"] = channel;
+    if (header_word(build)) {
+        request.headers["X-Build-Id"] = build;
+    }
+    request.timeout_seconds = kSapiTimeoutSeconds;
+    find_bool_field(args, "anonymous", call.anonymous);
+    return ok_data("{}");
+}
+
+Result Client::start_sapi(const CallInput& in, Host* host) {
+    std::string args = trim(in.args_json);
+    if (in.name == "get_public_config") {
+        // The values marked public. The service takes the channel from the address here.
+        const std::string channel = find_string_field(parse_top_level_object(args), "channel");
+        const std::string game = find_string_field(parse_top_level_object(args), "game_uid");
+        args = "{\"logic\":\"_config\",\"method\":\"GET\",\"anonymous\":true,\"query\":{\"channel\":" + json_quote(channel.empty() ? "stable" : to_lower(channel)) + "}";
+        args += game.empty() ? "}" : ",\"game_uid\":" + json_quote(game) + "}";
+    }
+    const auto pairs = parse_top_level_object(args);
+    std::string key;
+    if (to_upper(find_string_field(pairs, "method")) != "GET") {
+        // Each try of a write has the same key, so the service does it once.
+        key = find_string_field(pairs, "idempotency_key");
+        if (key.empty()) {
+            key = new_idempotency_key();
+        } else if (!valid_send_key(key)) {
+            return fail("BAD_REQUEST", "idempotency_key takes 16 to 128 letters, digits and . _ : -");
+        }
+    }
+
+    if (sapi_calls_.size() >= kMaxSapiCalls) {
+        // A game that never asks for its answers must not fill the memory.
+        auto old = std::find_if(sapi_calls_.begin(), sapi_calls_.end(), [](const std::shared_ptr<SapiCall>& call) { return call->done; });
+        if (old == sapi_calls_.end()) {
+            return fail("BUSY", "32 calls are still waiting for an answer", true);
+        }
+        sapi_calls_.erase(old);
+    }
+
+    auto call = std::make_shared<SapiCall>();
+    call->id = next_sapi_id_;
+    if (in.web) {
+        std::string params = "{";
+        for (const auto& pair : pairs) {
+            if (pair.first != "idempotency_key") {
+                params += json_quote(pair.first) + ":" + pair.second + ",";
+            }
+        }
+        params += "\"idempotency_key\":" + json_quote(key) + "}";
+        call->page_id = host->godot_start("sapi.call", params);
+        if (call->page_id == 0) {
+            return fail("NO_HOST", "window.Blazium is not available");
+        }
+    } else {
+        if (!http_) {
+            return fail("not_supported", "this build cannot send Scripted API calls");
+        }
+        const Result good = sapi_request(args, *call);
+        if (!good.ok) {
+            return good;
+        }
+        if (!call->anonymous && !native_ready_ && connect_jwt_.empty()) {
+            return fail("AUTH_REQUIRED", "nobody is signed in. A logic with auth = \"anonymous\" can be called with anonymous = true");
+        }
+        call->request.idempotency_key = key;
+        call->account = account_;
+        step_sapi(*call, current_unix_ms(in.now_ms));
+        if (call->done && !call->result.ok) {
+            return call->result; // nothing was sent
+        }
+    }
+    ++next_sapi_id_;
+    sapi_calls_.push_back(call);
+    return ok_data("{\"pending\":true,\"id\":" + std::to_string(call->id) + (key.empty() ? "" : ",\"idempotency_key\":" + json_quote(key)) + "}");
+}
+
+// Takes an answer that arrived, then sends what is due: the call, a request for a token, or the next try.
+void Client::step_sapi(SapiCall& call, int64_t now_ms) {
+    if (call.done || call.page_id != 0) {
+        return;
+    }
+    if (call.answer) {
+        HttpResponse response;
+        {
+            std::lock_guard<std::mutex> hold(call.answer->lock);
+            if (!call.answer->there) {
+                return;
+            }
+            response = std::move(call.answer->response);
+        }
+        call.answer.reset();
+        const bool good = response.status >= 200 && response.status < 300;
+        const bool was_token = call.asking_token;
+        call.asking_token = false;
+        if (was_token && good) {
+            // A new sign-in in the meantime makes this the token of another player.
+            const std::string token = field(response.body, "token");
+            int64_t seconds = 0;
+            std::string data;
+            find_raw_field(parse_top_level_object(response.body), "data", data);
+            find_int64_field(parse_top_level_object(data), "expires_in", seconds);
+            if (token.empty()) {
+                call.finish(fail("SERVER_ERROR", "the service gave no token", true));
+                return;
+            }
+            if (call.account == account_) {
+                tokens_.put("sapi " + call.game, token, seconds > 0 && seconds < 86400 ? static_cast<int>(seconds) : 600, now_ms);
+            }
+        } else if (good) {
+            call.finish(sapi_success(call.id, response.status, response.body));
+            return;
+        } else if (response.too_large) {
+            call.finish(fail("SERVER_ERROR", "the answer is larger than 1 MiB"));
+            return;
+        } else if (response.status == 401 && !was_token && !call.anonymous && !call.asked_again) {
+            // The token ran out early or was revoked. Ask for a new one, once.
+            call.asked_again = true;
+            tokens_.forget();
+            if (native_ready_) {
+                native_forget_tokens();
+            }
+        } else {
+            const SapiAttempt next = sapi_attempt(response.status, call.attempt, kSapiRetries, response.original_status);
+            if (!next.retry) {
+                call.finish(sapi_error(response.status, response.body));
+                return;
+            }
+            ++call.attempt;
+            const int64_t wait = response.retry_after_seconds > 0 ? int64_t{1000} * response.retry_after_seconds : next.delay_ms;
+            call.next_try_ms = now_ms + std::min(wait, kMaxSapiWaitMs);
+        }
+    }
+    // When the clock of the computer was set back, do not wait for the old time.
+    if (now_ms < call.next_try_ms && call.next_try_ms - now_ms <= kMaxSapiWaitMs) {
+        return;
+    }
+
+    HttpRequest request = call.request;
+    if (!call.anonymous) {
+        if (call.account != account_) {
+            call.finish(fail("AUTH_REQUIRED", "the signed-in account changed while the call was waiting", true));
+            return;
+        }
+        std::string token;
+        if (native_ready_) {
+            const Result given = native_token("sapi");
+            if (!given.ok) {
+                call.finish(given);
+                return;
+            }
+            token = field(given.data_json, "token");
+        } else if (!tokens_.get("sapi " + call.game, now_ms, token)) {
+            for (const auto& other : sapi_calls_) {
+                if (other.get() != &call && other->asking_token && other->account == call.account && other->game == call.game) {
+                    return; // one token is enough for all of them
+                }
+            }
+            // The login itself never goes to the Scripted API.
+            request = HttpRequest();
+            request.method = "POST";
+            request.url = "https://api.blazium.online/api/v1/private/games/" + url_quote(call.game) + "/tokens";
+            request.body = "{\"audience\":\"sapi\"}";
+            request.headers["Content-Type"] = "application/json";
+            request.headers["Accept"] = "application/json";
+            request.timeout_seconds = kSapiTimeoutSeconds;
+            token = connect_jwt_;
+            call.asking_token = true;
+        }
+        if (token.empty()) {
+            call.finish(fail("AUTH_REQUIRED", "there is no token for the Scripted API"));
+            return;
+        }
+        request.authorization = "Bearer " + token;
+    }
+    request.attempt = call.attempt;
+    auto answer = std::make_shared<HttpAnswer>();
+    call.answer = answer;
+    const bool started = http_ && http_(request, [answer](const HttpResponse& response) {
+        std::lock_guard<std::mutex> hold(answer->lock);
+        answer->response = response;
+        answer->there = true;
+    });
+    if (!started) {
+        call.answer.reset();
+        call.finish(fail("NETWORK", "the request could not be started", true));
+    }
+}
+
+// Gives out each answer once.
+Result Client::sapi_result(const CallInput& in, Host* host) {
+    int64_t id = 0;
+    find_int64_field(parse_top_level_object(in.args_json), "id", id);
+    for (auto it = sapi_calls_.begin(); it != sapi_calls_.end(); ++it) {
+        SapiCall& call = **it;
+        if (call.id != id) {
+            continue;
+        }
+        Result page;
+        if (!call.done && call.page_id != 0 && host != nullptr && host->godot_result(call.page_id, page)) {
+            if (page.ok) {
+                std::string body;
+                find_raw_field(parse_top_level_object(page.data_json), "data", body);
+                page = sapi_success(call.id, 200, body.empty() ? "null" : body);
+            }
+            call.finish(page);
+        }
+        if (!call.done) {
+            return ok_data("{\"pending\":true,\"id\":" + std::to_string(id) + "}");
+        }
+        const Result out = call.result;
+        sapi_calls_.erase(it);
+        return out;
+    }
+    return fail("BAD_REQUEST", "there is no call with this id, or its answer was already given");
+}
+
 Result Client::call(const CallInput& in, Host* host) {
     const Spec* spec = find_spec(in.table, in.name);
     if (spec == nullptr) {
@@ -3487,6 +4085,15 @@ Result Client::call(const CallInput& in, Host* host) {
     }
     if (in.table == "games" && (in.name == "take_bug_picture" || in.name == "bug_picture" || in.name == "drop_bug_picture")) {
         return bug_picture_call(in);
+    }
+    if (in.table == "sapi") {
+        if (in.name == "result") {
+            return sapi_result(in, host);
+        }
+        if (in.web && (host == nullptr || !host->has_blazium())) {
+            return fail("NO_HOST", "window.Blazium is not available");
+        }
+        return start_sapi(in, host);
     }
     if (in.table == "service" && in.name == "call_service") {
         const std::string method = field(in.args_json, "method");
@@ -3637,39 +4244,26 @@ Result Client::call(const CallInput& in, Host* host) {
     } else if (is_analytics_method(in.table, in.name)) {
         return analytics_dispatch(in);
     } else if (spec->web == WebPolicy::Unsupported || spec->web == WebPolicy::Call || spec->web == WebPolicy::Token) {
-        if (in.table == "sapi") {
-            HttpRequest request;
-            request.method = "POST";
-            request.url = "https://sapi.blazium.online/v1/logic";
-            request.body = in.args_json;
-            request.idempotency_key = new_idempotency_key();
-            HttpResponse response;
-            for (int attempt = 0; attempt < 4; ++attempt) {
-                request.attempt = attempt;
-                response = send_(request);
-                const SapiAttempt decision = sapi_attempt(response.status, attempt, 3, response.original_status);
-                if (response.status >= 200 && response.status < 300) {
-                    return ok_data(response.body.empty() ? "{}" : response.body);
-                }
-                if (!decision.retry) {
-                    break;
-                }
-            }
-            return fail("NETWORK", "the scripted api did not answer", true);
-        }
         if (in.table == "lobby" && (in.name == "send_action" || in.name == "send_chat" || in.name == "set_ready" ||
                                     in.name == "kick" || in.name == "start_game" || in.name == "get_lobby_data")) {
-            if (!native_ready_ && !connect_jwt_.empty()) {
+            if (socket_ && !native_ready_ && !connect_jwt_.empty()) {
                 return connect_lobby(in);
             }
-            const std::string frame = lobby_.send_op(in.name, in.args_json, in.now_ms);
-            return ok_data(std::string("{\"frame\":") + "\"" + json_escape(frame) + "\"}");
+            return fail("not_supported", "the lobby has no connection on desktop and phones yet, nothing was sent");
         }
         if (!native_ready_) {
+            const std::string before = connect_jwt_;
             const Result connected = connect_dispatch(in);
+            if (connect_jwt_ != before) {
+                ++account_;
+                tokens_.forget();
+            }
             if (connected.code != "unhandled") {
                 return connected;
             }
+        } else if (in.table == "games" && (in.name == "logout" || in.name == "start_login" || in.name == "restore_session" ||
+                                           in.name == "restore_session_from" || in.name == "sign_in_with_steam_ticket")) {
+            ++account_; // a call that waits must not go out for another player
         }
         const Result native = call_native(in, native_ready_);
         if (in.table == "games" && in.name == "init") {

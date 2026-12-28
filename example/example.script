@@ -6,6 +6,7 @@ function init(self)
     end
     assert(type(blazium.games.report_bug) == "function")
     assert(type(blazium.set_listener) == "function")
+    assert(type(blazium.sapi.invoke) == "function" and type(blazium.sapi.result) == "function")
     local report = json.decode(blazium.games.bug_report_result())
     assert(report.ok and report.data.state == "none")
     print("Blazium Games extension ready")

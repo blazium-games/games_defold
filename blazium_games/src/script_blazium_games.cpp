@@ -32,16 +32,19 @@ struct Pending {
 HttpCallbackResult OnHttp(HttpRequest*, void* user_data, const HttpResponseInfo* info) {
     Pending* pending = static_cast<Pending*>(user_data);
     const HttpResponseEvent event = HttpResponseGetEvent(info);
-    if (event == HTTP_RESPONSE_EVENT_DATA) {
+    if (event == HTTP_RESPONSE_EVENT_HEADER) {
+        blazium::read_header(pending->m_Response, HttpResponseGetHeader(info), HttpResponseGetHeaderSize(info));
+    } else if (event == HTTP_RESPONSE_EVENT_DATA) {
         // An answer is a few hundred bytes. Do not let a wrong server fill the memory.
         if (pending->m_Response.body.size() + HttpResponseGetDataSize(info) > 1024 * 1024) {
+            pending->m_Response.too_large = true;
             return HTTP_CALLBACK_RESULT_CANCEL;
         }
         pending->m_Response.body.append(static_cast<const char*>(HttpResponseGetData(info)), HttpResponseGetDataSize(info));
     } else if (event == HTTP_RESPONSE_EVENT_COMPLETE) {
         const HttpResult result = HttpResponseGetResult(info);
         const bool answered = result == HTTP_RESULT_OK || result == HTTP_RESULT_NOT_200_OK;
-        pending->m_Response.status = answered ? HttpResponseGetStatusCode(info) : 0;
+        pending->m_Response.status = answered && !pending->m_Response.too_large ? HttpResponseGetStatusCode(info) : 0;
         pending->m_Done(pending->m_Response);
         delete pending;
     }
@@ -54,8 +57,8 @@ bool StartHttp(HttpService* service, const blazium::HttpRequest& in, std::functi
         return false;
     }
     bool ok = HttpSetMethod(request, in.method.c_str()) == HTTP_RESULT_OK && HttpSetURL(request, in.url.c_str()) == HTTP_RESULT_OK &&
-              HttpSetRequestBody(request, in.body.data(), static_cast<uint32_t>(in.body.size())) == HTTP_RESULT_OK &&
-              HttpSetTimeout(request, 60 * 1000 * 1000) == HTTP_RESULT_OK && HttpSetChunkedTransfer(request, 0) == HTTP_RESULT_OK &&
+              (in.body.empty() || HttpSetRequestBody(request, in.body.data(), static_cast<uint32_t>(in.body.size())) == HTTP_RESULT_OK) &&
+              HttpSetTimeout(request, static_cast<uint32_t>(in.timeout_seconds) * 1000 * 1000) == HTTP_RESULT_OK && HttpSetChunkedTransfer(request, 0) == HTTP_RESULT_OK &&
               HttpSetIgnoreCache(request, 1) == HTTP_RESULT_OK;
     for (const auto& header : in.headers) {
         ok = ok && HttpAddHeader(request, (header.first + ": " + header.second).c_str()) == HTTP_RESULT_OK;

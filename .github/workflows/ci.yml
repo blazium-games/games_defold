@@ -128,8 +128,37 @@ jobs:
           name: form-pictures
           path: dist/form
 
+  scripted-api:
+    name: Scripted API in a real engine
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: blazium-games
+          path: dist
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - name: Get official Defold 1.14.2
+        run: |
+          curl --fail --location --retry 3 https://github.com/defold/defold/releases/download/1.14.2/bob.jar -o "$RUNNER_TEMP/bob.jar"
+          echo "360254ced485cd1ed35c56143acefc3954ee3753745e110699643c9fc9cdf7c9  $RUNNER_TEMP/bob.jar" | sha256sum -c -
+      - name: Call a local server from a game
+        run: |
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=sapi.blazium.online -keyout "$RUNNER_TEMP/key.pem" -out "$RUNNER_TEMP/cert.pem"
+          cat "$RUNNER_TEMP/key.pem" "$RUNNER_TEMP/cert.pem" > "$RUNNER_TEMP/both.pem"
+          echo "127.0.0.1 api.blazium.online sapi.blazium.online" | sudo tee -a /etc/hosts
+          sudo sysctl net.ipv4.ip_unprivileged_port_start=443
+          python3 tools/test_sapi.py "$RUNNER_TEMP/bob.jar" "$RUNNER_TEMP/both.pem"
+
   release:
-    needs: [core, package, consumer, form]
+    needs: [core, package, consumer, form, scripted-api]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

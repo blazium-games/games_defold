@@ -1,0 +1,44 @@
+-- Calls the server of tools/test_sapi.py and prints each answer with the number of frames that ran until then.
+local calls = {
+    { name = "score", args = { logic = "score", body = { score = 1200, tags = { "a", "b" } }, channel = "beta" } },
+    { name = "broken", args = { logic = "broken" } },
+    { name = "coins", args = { logic = "coins" } },
+    { name = "slow", args = { logic = "slow" } },
+    { name = "large", args = { logic = "large" } },
+    { name = "remove", args = { logic = "remove", method = "DELETE", query = { slot = 2 } } },
+    { name = "open", args = { logic = "open", method = "GET", anonymous = true } },
+}
+
+function init(self)
+    local game = "11111111-1111-4111-8111-111111111111"
+    assert(json.decode(blazium.sapi.invoke({ logic = "score" })).error.code == "BAD_REQUEST") -- no game yet
+    blazium.games.restore_session({ token = "login-1", game_uid = game })
+    self.waiting = {}
+    self.frame = 0
+    for _, call in ipairs(calls) do
+        local before = socket.gettime()
+        local text = blazium.sapi.invoke(call.args)
+        local started = json.decode(text)
+        assert(started.ok and started.data.pending, text)
+        assert(socket.gettime() - before < 0.2, "the game stood still")
+        self.waiting[started.data.id] = call.name
+    end
+    print("TEST lobby " .. json.decode(blazium.lobby.send_action({ action_id = "move" })).error.code)
+    print("TEST login " .. json.decode(blazium.games.start_login({ game_uid = game })).error.code)
+end
+
+function update(self, dt)
+    self.frame = self.frame + 1
+    for id, name in pairs(self.waiting) do
+        local text = blazium.sapi.result(id)
+        local result = json.decode(text)
+        if not (result.ok and result.data.pending) then
+            self.waiting[id] = nil
+            print("TEST " .. name .. " frame " .. self.frame .. " " .. text)
+        end
+    end
+    if not next(self.waiting) and not self.ended then
+        self.ended = true
+        print("TEST end")
+    end
+end

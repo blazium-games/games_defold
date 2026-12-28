@@ -136,6 +136,26 @@ int main() {
         expect(sent[0].body.find("\"quit\"") != std::string::npos, "Lua quit serialized");
     }
 
+    // blazium.sapi: a table starts a call, its number asks for the answer.
+    {
+        blazium::HttpRequest got;
+        client.set_http([&](const blazium::HttpRequest& call, std::function<void(const blazium::HttpResponse&)> done) {
+            got = call;
+            blazium::HttpResponse answer;
+            answer.status = 200;
+            answer.body = "{\"best\":7}";
+            done(answer);
+            return true;
+        });
+        const std::string started = call_lua_fn(L, "sapi", "invoke", {MockLuaValue::make_str("{\"logic\":\"best\",\"anonymous\":true}")});
+        expect(started.find("\"pending\":true,\"id\":1") != std::string::npos, "invoke returns at once");
+        expect(got.url == "https://sapi.blazium.online/v1/11111111-1111-4111-8111-111111111111/best", "the call names the game and the logic");
+        client.update(1700000000000LL);
+        const std::string result = call_lua_fn(L, "sapi", "result", {MockLuaValue::make_num(1)});
+        expect(result.find("\"body\":{\"best\":7}") != std::string::npos, "result takes the number of the call");
+        client.set_http(blazium::HttpStart());
+    }
+
     // Browser requests are bound to the page supplied by the extension.
     struct TestPage : public blazium::Host {
         std::string target;

@@ -38,6 +38,8 @@ struct Result {
     std::string message;
     bool retryable = false;
     std::string data_json = "{}";
+    std::string key; // of a failed Scripted API call: the reason the service or the script gave
+    int status = 0;  // of a failed Scripted API call: the HTTP status, 0 when there was no answer
     std::string json() const;
 };
 
@@ -63,7 +65,11 @@ struct HttpResponse {
     int retry_after_seconds = 0;
     // The status of the service when our host replaced its answer (x-do-orig-status). 0 otherwise.
     int original_status = 0;
+    bool too_large = false; // the answer was over the limit, status is 0 then
 };
+
+// Takes the two headers above from one "Name: value" line.
+void read_header(HttpResponse& response, const char* line, size_t size);
 
 struct HttpRequest {
     std::string method;
@@ -73,6 +79,7 @@ struct HttpRequest {
     std::string authorization;
     std::map<std::string, std::string> headers;
     int attempt = 0;
+    int timeout_seconds = 60;
 };
 
 using HttpSend = std::function<HttpResponse(const HttpRequest&)>;
@@ -179,6 +186,9 @@ struct EventBatch;
 // The last bug report. A network thread may finish it, so it has its own lock.
 struct BugReport;
 
+// One Scripted API call from its start until the game took the answer.
+struct SapiCall;
+
 struct BugText {
     std::string message;
     std::string version;
@@ -229,6 +239,10 @@ private:
     Result analytics_dispatch(const CallInput& in);
     Result report_bug(const CallInput& in, Host* host);
     Result bug_report_result(Host* host);
+    Result sapi_request(const std::string& args_json, SapiCall& call) const;
+    Result start_sapi(const CallInput& in, Host* host);
+    void step_sapi(SapiCall& call, int64_t now_ms);
+    Result sapi_result(const CallInput& in, Host* host);
     HttpRequest bug_request(const BugText& bug, const std::string& picture, const std::string& type, const std::string& id, bool signed_in) const;
     std::string saved_bug_file(int slot) const;
     bool read_saved_bug(const std::string& path, int64_t now_sec, SavedBug& out) const;
@@ -273,7 +287,11 @@ private:
     std::string game_uid_for_events() const { return app_id_.empty() ? connect_game_uid_ : app_id_; }
 
     HttpSend send_;
+    bool can_wait_ = false; // send_ is a real sender. Defold has none: a game must not stand still.
     HttpStart http_;
+    std::vector<std::shared_ptr<SapiCall>> sapi_calls_;
+    int next_sapi_id_ = 1;
+    int account_ = 0; // counts sign-ins and sign-outs
     std::function<void(bool, const std::string&)> log_;
     std::shared_ptr<EventBatch> sending_;
     int64_t last_send_ms_ = 0;

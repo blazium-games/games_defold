@@ -24,30 +24,19 @@ function init(self)
 end
 ```
 
-Projects moving from an engine with Blazium built in should switch to the official editor and remove any old local copy of `blazium_games` before adding the dependency. Keep existing Lua calls. The API includes `blazium.games`, `blazium.lobby`, `blazium.ice`, `blazium.sapi`, `blazium.service` and `blazium.set_listener`. Some of them work on HTML5 only, see below.
+Projects moving from an engine with Blazium built in should switch to the official editor and remove any old local copy of `blazium_games` before adding the dependency. Keep existing Lua calls. The API includes `blazium.games`, `blazium.lobby`, `blazium.ice`, `blazium.sapi`, `blazium.service` and `blazium.set_listener`. Not all of them work on every platform, see below.
 
-### Not on desktop and phones yet
+### What works where
 
-These calls work on HTML5 only. On desktop and phones they send nothing, not even with the native library:
+| | HTML5 on the play page | Windows and Linux with the native library | Desktop and phones without the library |
+|---|---|---|---|
+| Analytics, bug reports | yes | yes | yes |
+| `blazium.sapi` | yes | yes | yes. Without `anonymous = true` it needs a session from `restore_session` |
+| Sign-in with `start_login` | the page signs the player in | yes | no, `not_supported` |
+| `create_lobby`, `join_lobby`, `leave_lobby` | no | yes, as far as your copy of the library has them | no, `library_not_loaded` |
+| `send_action`, `send_chat`, `set_ready`, `kick`, `start_game`, `get_lobby_data` | the page sends them, but the answer does not reach Lua | **no, `not_supported`** | **no, `not_supported`** |
 
-- `blazium.sapi`: every call ends with the error `NETWORK`.
-- `send_action`, `send_chat`, `set_ready`, `kick`, `start_game` and `get_lobby_data` in `blazium.lobby`: nothing reaches the lobby, even when the call says `ok`.
-
-With the native library on Windows or Linux you can call the Scripted API yourself. Ask for a token and use Defold's `http.request`:
-
-```lua
-local token = json.decode(blazium.games.request_scoped_token({ audience = "sapi" }))
-if token.ok then
-    local headers = {
-        ["Authorization"] = "Bearer " .. token.data.token,
-        ["Content-Type"] = "application/json",
-        ["Idempotency-Key"] = "score-42-1", -- a new value for each write, the same one when you try it again
-    }
-    http.request("https://sapi.blazium.online/v1/GAME_UID/submit_score", "POST", function(self, id, response)
-        print(response.status, response.response)
-    end, headers, json.encode({ score = 1200 }))
-end
-```
+The lobby has no connection of its own on desktop and phones yet. A call that ends with `not_supported` sent nothing.
 
 The extension uses the public Defold SDK. CI tests Defold 1.14.2. Analytics and guest bug reports use game and build identifiers. Desktop launcher features use the optional `blazium_api64.dll` or `libblazium_api.so` when available. On HTML5, the Blazium play page provides `window.Blazium` and the token endpoint. Scoped tokens stay on the current HTTPS game page under `play.blazium.online` or the current Discord activity proxy. A standalone browser page cannot supply player account features without that host.
 
@@ -55,12 +44,45 @@ When `blazium.games.request_scoped_token` succeeds, the token is `result.data.to
 
 ### Games with the native library
 
-Put `blazium_api64.dll` or `libblazium_api.so` and your `game.blaze` next to the game, then call `blazium.games.init()` once. After that the library signs the player in, keeps the session and gives the tokens. Without the library, `start_login` does not work on desktop and phones.
+Put `blazium_api64.dll` or `libblazium_api.so` and your `game.blaze` next to the game, then call `blazium.games.init()` once. After that the library signs the player in, keeps the session and gives the tokens. Without the library, `start_login` answers `not_supported` on desktop and phones.
 
 - `start_login()` returns at once. Call `is_signed_in()` about twice a second: `result.data.signed_in` says when it is done. Until then `result.data.login` has the `state` and the `login_url` to show.
 - `set_stat({ slug = "wins", value = 3 })`, `unlock_achievement({ slug = "first_win" })` and the other calls take the same names as the service.
 - `not_supported` means that the library has no such function, and `library_too_old` that your copy misses one.
 - Up to version 1.1.0 most of these calls failed with `library_not_loaded` although the library was there.
+
+## Scripted API
+
+`blazium.sapi.invoke` calls a [logic of your game](https://docs.blazium.games/scripted-api). It returns at once, on every platform. Ask for the answer in `update`:
+
+```lua
+function init(self)
+    local started = json.decode(blazium.sapi.invoke({ logic = "submit_score", body = { score = 1200 } }))
+    self.call = started.ok and started.data.id
+end
+
+function update(self, dt)
+    if self.call then
+        local result = json.decode(blazium.sapi.result(self.call))
+        if not (result.ok and result.data.pending) then
+            self.call = nil -- each answer is given once
+            print(result.ok and result.data.body.best or result.error.code)
+        end
+    end
+end
+```
+
+[example/scripted_api.script](example/scripted_api.script) is the same with all errors shown.
+
+- `invoke` takes `logic`, `method` (`POST` when left out), `body` (a table, up to 64 KiB), `query` (a table), `anonymous`, `channel` (`stable` when left out), `build_id` and `idempotency_key`. `GET` and `DELETE` use `query` instead of `body`. `call_logic` is the same function.
+- The game is the one from the library, `restore_session` or `configure_analytics`. You can also give `game_uid`.
+- The answer has `status` and `body`. An error has `code`, `message` and `retryable`, and `key` and `status` when the service answered. `key` is the reason that your script gave, such as `not_enough_coins`.
+- The codes are the same as in the browser: `AUTH_REQUIRED`, `RATE_LIMITED`, `FEATURE_OFF`, `BAD_REQUEST`, `SERVER_ERROR` and `NETWORK`. Errors of the native library keep their own codes.
+- The extension gets a short token for this game and sends only that. The player's login never goes to the Scripted API.
+- After 429, 503 or no answer in 15 seconds it tries up to three more times, with the same `Idempotency-Key`, so a write counts once. Any other error from 500 on is not repeated, because your script may have changed something already. Give your own `idempotency_key` (16 to 128 characters) when the same write may start again later.
+- `get_public_config({ channel = "stable" })` reads the public config values in the same way.
+- Up to 32 calls can wait at the same time.
+- Up to version 1.1.3 these calls sent nothing on desktop and phones, and in the browser the answer did not reach Lua.
 
 ## Analytics, persistent queue and Lua tables
 
@@ -189,6 +211,8 @@ python3 tools/package.py
 python3 -m unittest discover -s tests -p test_package.py
 python3 tools/build_consumer.py /path/to/bob.jar x86_64-linux --smoke
 ```
+
+`tools/test_sapi.py` calls the Scripted API from a real engine, with a local server in place of the service.
 
 `tools/test_form.py` uses the form in a real engine on a virtual screen, with a local server in place of the service. The checks on GitHub show how to set it up.
 

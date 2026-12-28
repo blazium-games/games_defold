@@ -1,8 +1,10 @@
 #include "core/blazium_api.hpp"
 
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -112,6 +114,27 @@ int main() {
     expect(call("games", "use_item", "{\"item_id\":\"i\"}").code == "library_too_old", "a missing function");
     expect(call("games", "merge_status", "{}").code == "not_supported", "no such call in the library");
     expect(web_calls == 0, "after init the library does the work, not the extension");
+
+    // The Scripted API: the library gives the token, the extension sends the call.
+    std::vector<blazium::HttpRequest> sent;
+    int status = 401;
+    client.set_http([&](const blazium::HttpRequest& request, std::function<void(const blazium::HttpResponse&)> done) {
+        sent.push_back(request);
+        blazium::HttpResponse answer;
+        answer.status = status;
+        answer.body = "{}";
+        status = 200;
+        done(answer);
+        return true;
+    });
+    expect(call("sapi", "invoke", "{\"logic\":\"best\",\"game_uid\":\"g\"}").ok && std::string(last()) == "RequestToken|sapi", "asks the library for a token");
+    expect(sent.size() == 1 && sent[0].url == "https://sapi.blazium.online/v1/g/best" && sent[0].authorization == "Bearer T", "sends the call with it");
+    client.update(2500);
+    expect(sent.size() == 2 && sent[1].idempotency_key == sent[0].idempotency_key, "a 401 gets a new token and one more try");
+    client.update(2600);
+    expect(call("sapi", "result", "{\"id\":1}").data_json.find("\"status\":200") != std::string::npos, "the answer");
+    expect(call("lobby", "send_action", "{}").code == "not_supported", "the lobby has no connection, also with the library");
+    client.set_http(blazium::HttpStart());
 
     expect(call("games", "logout", "{}").ok && std::string(last()) == "Logout", "logout");
     expect(call("games", "shutdown", "{}").ok && std::string(last()) == "Shutdown", "shutdown");
