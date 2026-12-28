@@ -49,6 +49,15 @@ function init(self)
 end
 
 function update(self, dt)
+    if sys.get_config("test.silent") == "1" then
+        local accepted = io.open("lobby-accepted", "r")
+        if accepted then
+            accepted:close()
+            print("TEST exit during handshake")
+            sys.exit(0)
+        end
+        return
+    end
     self.frames = self.frames + 1
     if self.quit then
         self.quit = self.quit - 1

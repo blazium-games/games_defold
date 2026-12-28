@@ -10,7 +10,9 @@ from http.server import BaseHTTPRequestHandler
 import json
 import re
 import struct
-from threading import Lock
+import os
+import subprocess
+from threading import Event, Lock
 import time
 
 from engine_game import arguments, play
@@ -152,10 +154,44 @@ def check_strangers(text):
     assert not requests and not connections, "the login went to a server that nobody knows"
 
 
+def check_silent_lobby(engine, project, context, tmp, first_run):
+    check(first_run)  # before the second game adds its own login and ticket requests
+    # Let the API answer normally. When the lobby client connects, withhold the
+    # server's first TLS response until the game has finished shutting down.
+    accepted, release = Event(), Event()
+
+    def pause_lobby(sock, name, ctx):
+        if name == "lobby.blazium.online":
+            (project / "lobby-accepted").touch()
+            accepted.set()
+            release.wait(10)
+
+    context.sni_callback = pause_lobby
+    with subprocess.Popen([str(engine), "build/default/game.projectc", "--config=test.silent=1"],
+                          cwd=project, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          env={**os.environ, "BLAZIUM_STORAGE_DIR": tmp}) as game:
+        try:
+            assert accepted.wait(15), "the game did not reach the silent lobby"
+            start = time.monotonic()
+            output, _ = game.communicate(timeout=2)
+            elapsed = time.monotonic() - start
+            assert game.returncode == 0 and b"TEST exit during handshake" in output and b"ERROR:SCRIPT" not in output, output
+            # The old detached worker could also give a quick exit, before it timed out.
+            assert b"SSL handshake timeout" in output, output
+            print(f"Silent lobby shutdown in {elapsed:.3f}s")
+        finally:
+            if game.poll() is None:
+                game.kill()
+            release.set()
+            context.sni_callback = None
+
+
 def main():
     args = arguments(__doc__)
-    text = play(args, "Lobby test", Service, ("api.blazium.online", "lobby.blazium.online"), "lobby", quits=True)
-    (check_strangers if args.strangers else check)(text)
+    text = play(args, "Lobby test", Service, ("api.blazium.online", "lobby.blazium.online"), "lobby", quits=True,
+                extra_run=None if args.strangers else check_silent_lobby)
+    if args.strangers:
+        check_strangers(text)
     print("Lobby ok")
 
 

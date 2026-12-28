@@ -29,7 +29,7 @@ def arguments(description):
     return parser.parse_args()
 
 
-def play(args, title, service, hosts, folder, samples=(), quits=False):
+def play(args, title, service, hosts, folder, samples=(), quits=False, extra_run=None):
     """Runs tests/<folder> until it prints "TEST end" and gives back what it printed. With quits, it ends itself.
 
     The game checks the certificate of the server, as the README asks for.
@@ -89,6 +89,8 @@ def play(args, title, service, hosts, folder, samples=(), quits=False):
             if code is None:
                 game.kill()
                 game.wait(10)
+            if extra_run and code == 0:
+                extra_run(engine, project, context, tmp, log.read_text(errors="replace"))
             server.shutdown()
         text = log.read_text(errors="replace")
         print(text)

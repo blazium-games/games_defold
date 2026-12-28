@@ -29,7 +29,8 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-const int kDialMicroseconds = 10 * 1000 * 1000;
+// Defold cannot interrupt an in-flight TLS handshake. Bound the wait before joining the worker.
+const int kDialMicroseconds = 1500 * 1000;
 const int kReadMicroseconds = 10 * 1000; // a message of the game waits for this at most
 // Messages that the game did not take yet. With more, the thread stops reading.
 const size_t kMaxWaiting = 1024;
@@ -46,18 +47,20 @@ struct Connection {
     std::atomic<bool> open{false};
     std::atomic<bool> stop{false};
     std::atomic<bool> done{false};
-    int cancel = 0; // read by Defold while it looks up the address
     dmThread::Thread thread = 0;
 };
 
-bool SendAll(dmSSLSocket::Socket socket, const std::string& bytes) {
+bool SendAll(dmSSLSocket::Socket socket, const std::string& bytes, const Connection& connection) {
     const Clock::time_point end = Clock::now() + std::chrono::seconds(10);
     size_t at = 0;
     while (at < bytes.size()) {
         int sent = 0;
         const int size = static_cast<int>(bytes.size() - at < 16384 ? bytes.size() - at : 16384);
         const dmSocket::Result result = dmSSLSocket::Send(socket, bytes.data() + at, size, &sent);
-        if (result == dmSocket::RESULT_OK) {
+        if (connection.stop && (result != dmSocket::RESULT_OK || sent != size)) {
+            return false;
+        }
+        if (result == dmSocket::RESULT_OK && sent > 0) {
             at += static_cast<size_t>(sent);
         } else if ((result != dmSocket::RESULT_TRY_AGAIN && result != dmSocket::RESULT_WOULDBLOCK) || Clock::now() > end) {
             return false;
@@ -107,7 +110,7 @@ void Talk(Connection& connection, dmSSLSocket::Socket socket, blazium::WebSocket
             web.lost(); // a phone can lose its network without any sign
         }
         const std::string bytes = web.take_output();
-        if (!bytes.empty() && !SendAll(socket, bytes)) {
+        if (!bytes.empty() && !SendAll(socket, bytes, connection)) {
             web.lost();
         }
         if (web.finished()) {
@@ -126,7 +129,7 @@ void Talk(Connection& connection, dmSSLSocket::Socket socket, blazium::WebSocket
             waiting_for_pong = false;
             web.feed(buffer.data(), static_cast<size_t>(size));
             const std::string answer = web.take_output(); // a pong or a goodbye, also when this was the end
-            if (!answer.empty() && !SendAll(socket, answer)) {
+            if (!answer.empty() && !SendAll(socket, answer, connection)) {
                 web.lost();
             }
         } else if (result == dmSocket::RESULT_WOULDBLOCK || result == dmSocket::RESULT_TRY_AGAIN) {
@@ -149,11 +152,13 @@ void Work(void* context) {
     if (dmConnectionPool::New(&params, &pool) == dmConnectionPool::RESULT_OK) {
         dmConnectionPool::HConnection handle = 0;
         dmSocket::Result reason = dmSocket::RESULT_OK;
-        if (dmConnectionPool::Dial(pool, connection.host.c_str(), 443, true, kDialMicroseconds, &connection.cancel, &handle, &reason) == dmConnectionPool::RESULT_OK) {
+        if (!connection.stop && dmConnectionPool::Dial(pool, connection.host.c_str(), 443, true, kDialMicroseconds, &handle, &reason) == dmConnectionPool::RESULT_OK) {
             dmSSLSocket::Socket socket = dmConnectionPool::GetSSLSocket(pool, handle);
             dmSocket::SetNoDelay(dmConnectionPool::GetSocket(pool, handle), true);
             dmSSLSocket::SetReceiveTimeout(socket, kReadMicroseconds);
-            Talk(connection, socket, web);
+            if (!connection.stop) {
+                Talk(connection, socket, web);
+            }
             dmConnectionPool::Close(pool, handle);
         }
         dmConnectionPool::Delete(pool);
@@ -215,27 +220,20 @@ public:
     void close() override {
         if (now_) {
             now_->stop = true;
-            now_->cancel = 1;
             old_.push_back(now_);
             now_.reset();
         }
     }
 
-    // Takes back the threads that ended. At the end of the game it gives the others a second.
+    // Ordinary closes stay asynchronous. At shutdown all workers must finish before Defold
+    // tears down the network services that they use.
     void clean(bool last) {
-        const Clock::time_point end = Clock::now() + std::chrono::seconds(1);
         for (size_t i = 0; i < old_.size();) {
-            while (last && !old_[i]->done && Clock::now() < end) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            }
-            if (old_[i]->done) {
-                dmThread::Join(old_[i]->thread);
-            } else if (last) {
-                dmThread::Detach(old_[i]->thread);
-            } else {
+            if (!last && !old_[i]->done) {
                 ++i;
                 continue;
             }
+            dmThread::Join(old_[i]->thread);
             old_.erase(old_.begin() + static_cast<std::ptrdiff_t>(i));
         }
     }
