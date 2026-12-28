@@ -1,4 +1,4 @@
-"""Create, use and lose a lobby from a real engine on Linux, without a screen.
+"""Create, use and lose a lobby from a real engine on Linux or Windows, without a screen.
 
 A server on this computer answers in place of the service. api.blazium.online and lobby.blazium.online must
 point to 127.0.0.1 (/etc/hosts), so nothing reaches the service. Port 443 must be free and allowed.
