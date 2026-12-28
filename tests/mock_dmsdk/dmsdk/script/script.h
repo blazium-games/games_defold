@@ -176,3 +176,46 @@ inline int lua_next(lua_State* L, int idx) {
     L->stack.push_back(tbl->table->entries[pos].second);
     return 1;
 }
+
+// The callback functions of the Defold SDK. An error in a script is not part of this shim.
+inline int mock_callbacks = 0; // how many callbacks are alive
+namespace dmScript {
+struct LuaCallbackInfo {
+    lua_State* L = nullptr;
+    MockLuaValue fn;
+    bool valid = true;
+};
+inline LuaCallbackInfo* CreateCallback(lua_State* L, int index) {
+    MockLuaValue* v = mock_slot(L, index);
+    if (!v || v->type != LUA_TFUNCTION) return nullptr;
+    ++mock_callbacks;
+    LuaCallbackInfo* out = new LuaCallbackInfo;
+    out->L = L;
+    out->fn = *v;
+    return out;
+}
+inline bool IsCallbackValid(LuaCallbackInfo* c) { return c != nullptr && c->valid; }
+inline void DestroyCallback(LuaCallbackInfo* c) {
+    --mock_callbacks;
+    delete c;
+}
+inline lua_State* GetCallbackLuaContext(LuaCallbackInfo* c) { return c->L; }
+inline bool SetupCallback(LuaCallbackInfo* c) {
+    c->L->stack.push_back(c->fn);
+    c->L->stack.push_back(MockLuaValue::make_str("self"));
+    return true;
+}
+inline void TeardownCallback(LuaCallbackInfo*) {}
+inline int PCall(lua_State* L, int nargs, int) {
+    const size_t at = L->stack.size() - static_cast<size_t>(nargs) - 1;
+    const MockLuaValue fn = L->stack[at];
+    std::vector<MockLuaValue> below(L->stack.begin(), L->stack.begin() + static_cast<std::ptrdiff_t>(at));
+    L->stack.erase(L->stack.begin(), L->stack.begin() + static_cast<std::ptrdiff_t>(at) + 1);
+    const std::vector<MockLuaValue> upvalues = L->current_upvalues;
+    L->current_upvalues = fn.upvalues;
+    fn.fn(L);
+    L->current_upvalues = upvalues;
+    L->stack = below;
+    return 0;
+}
+} // namespace dmScript

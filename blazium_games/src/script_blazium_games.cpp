@@ -11,6 +11,7 @@
 
 #include "blazium_bind.h"
 #include "blazium_picture.h"
+#include "blazium_socket.h"
 
 #include <dmsdk/dlib/http.h>
 #include <dmsdk/extension/extension.hpp>
@@ -32,16 +33,19 @@ struct Pending {
 HttpCallbackResult OnHttp(HttpRequest*, void* user_data, const HttpResponseInfo* info) {
     Pending* pending = static_cast<Pending*>(user_data);
     const HttpResponseEvent event = HttpResponseGetEvent(info);
-    if (event == HTTP_RESPONSE_EVENT_DATA) {
+    if (event == HTTP_RESPONSE_EVENT_HEADER) {
+        blazium::read_header(pending->m_Response, HttpResponseGetHeader(info), HttpResponseGetHeaderSize(info));
+    } else if (event == HTTP_RESPONSE_EVENT_DATA) {
         // An answer is a few hundred bytes. Do not let a wrong server fill the memory.
         if (pending->m_Response.body.size() + HttpResponseGetDataSize(info) > 1024 * 1024) {
+            pending->m_Response.too_large = true;
             return HTTP_CALLBACK_RESULT_CANCEL;
         }
         pending->m_Response.body.append(static_cast<const char*>(HttpResponseGetData(info)), HttpResponseGetDataSize(info));
     } else if (event == HTTP_RESPONSE_EVENT_COMPLETE) {
         const HttpResult result = HttpResponseGetResult(info);
         const bool answered = result == HTTP_RESULT_OK || result == HTTP_RESULT_NOT_200_OK;
-        pending->m_Response.status = answered ? HttpResponseGetStatusCode(info) : 0;
+        pending->m_Response.status = answered && !pending->m_Response.too_large ? HttpResponseGetStatusCode(info) : 0;
         pending->m_Done(pending->m_Response);
         delete pending;
     }
@@ -54,8 +58,8 @@ bool StartHttp(HttpService* service, const blazium::HttpRequest& in, std::functi
         return false;
     }
     bool ok = HttpSetMethod(request, in.method.c_str()) == HTTP_RESULT_OK && HttpSetURL(request, in.url.c_str()) == HTTP_RESULT_OK &&
-              HttpSetRequestBody(request, in.body.data(), static_cast<uint32_t>(in.body.size())) == HTTP_RESULT_OK &&
-              HttpSetTimeout(request, 60 * 1000 * 1000) == HTTP_RESULT_OK && HttpSetChunkedTransfer(request, 0) == HTTP_RESULT_OK &&
+              (in.body.empty() || HttpSetRequestBody(request, in.body.data(), static_cast<uint32_t>(in.body.size())) == HTTP_RESULT_OK) &&
+              HttpSetTimeout(request, static_cast<uint32_t>(in.timeout_seconds) * 1000 * 1000) == HTTP_RESULT_OK && HttpSetChunkedTransfer(request, 0) == HTTP_RESULT_OK &&
               HttpSetIgnoreCache(request, 1) == HTTP_RESULT_OK;
     for (const auto& header : in.headers) {
         ok = ok && HttpAddHeader(request, (header.first + ": " + header.second).c_str()) == HTTP_RESULT_OK;
@@ -86,8 +90,26 @@ static dmExtension::Result Initialize(dmExtension::Params* params) {
             return StartHttp(service, request, std::move(done));
         });
     }
+    g_Client.set_lobby_socket(BlaziumGames_LobbySocket());
+#ifdef __APPLE__
+    // Defold checks no server there (its issue 14120), so the login of the player stays on the device unless the game wants otherwise.
+    g_Client.set_login_allowed(dmConfigFile::GetInt(params->m_ConfigFile, "blazium_games.apple_unchecked_login", 0) == 1);
+#endif
 #ifdef DM_DEBUG
     g_Client.set_debug_engine(true);
+    const char* certificates = dmConfigFile::GetString(params->m_ConfigFile, "network.ssl_certificates", "");
+    const bool checked = certificates != 0 && certificates[0] != 0;
+#ifdef __APPLE__
+    if (checked) {
+        dmLogWarning("blazium_games: leave network.ssl_certificates in game.project empty for macOS and iOS. "
+                     "Up to Defold 1.14.2 every HTTPS request fails there when it is set (Defold issue 14120).");
+    }
+#else
+    if (!checked) {
+        dmLogWarning("blazium_games: set network.ssl_certificates in game.project to /builtins/ca-certificates/cacert.pem. "
+                     "Without it, Defold does not check who the server is, and someone on the same network could read the player's login.");
+    }
+#endif
 #else
     g_Client.set_debug_engine(false);
 #endif
@@ -113,6 +135,8 @@ static dmExtension::Result Update(dmExtension::Params*) {
 static dmExtension::Result Finalize(dmExtension::Params*) {
     g_Client.set_http(blazium::HttpStart());
     g_Client.close();
+    g_Client.set_lobby_socket(0);
+    BlaziumGames_StopLobbySocket();
     BlaziumGames_WatchPicture(0);
     BlaziumGames_SetRuntime(0, 0, false);
     return dmExtension::RESULT_OK;

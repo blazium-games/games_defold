@@ -27,6 +27,7 @@ function load(origin, host) {
     vm.runInNewContext(source, context);
     context.BlaziumConsentState = library.$BlaziumConsentState;
     context.BlaziumConsent = library.$BlaziumConsent;
+    context.BlaziumGamesCalls = library.$BlaziumGamesCalls;
     return { library, requests };
 }
 
@@ -48,14 +49,15 @@ function browser(answer = {}) {
     const call = (method, data = {}) => JSON.parse(library.BlaziumGames_Call(method, JSON.stringify(data)).text);
     const form = command => call("defoldConsent." + command);
     const tick = async () => { await new Promise(resolve => setImmediate(resolve)); return form("poll"); };
-    return { call, form, tick, calls, requests, host };
+    const start = (method, data = {}) => library.BlaziumGames_Start(method, JSON.stringify(data));
+    return { call, start, form, tick, calls, requests, host };
 }
 
 test("only the v2 form may forward a browser session choice and scene", async () => {
     const page = browser({ consent: "granted" });
     page.call("analytics.setConsent", { analytics: true, consent_text: 2 });
     page.form("acceptV2");
-    page.call("analytics.screen", { screen: "Start" });
+    page.start("analytics.screen", { screen: "Start" });
     assert.equal(page.form("openV2").pending, true);
     const first = await page.tick();
     assert.equal(first.show, true);

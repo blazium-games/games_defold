@@ -9,7 +9,10 @@
 
 #pragma once
 
+#include "blazium_ws.hpp"
+
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -38,6 +41,8 @@ struct Result {
     std::string message;
     bool retryable = false;
     std::string data_json = "{}";
+    std::string key; // of a failed Scripted API call: the reason the service or the script gave
+    int status = 0;  // of a failed Scripted API call: the HTTP status, 0 when there was no answer
     std::string json() const;
 };
 
@@ -55,13 +60,21 @@ struct Host {
     // Like godot_start for a bug report. The page keeps the play session and the player's choice, so it adds the session.
     virtual int start_bug_report(const std::string& params_json) { return godot_start("bugs.report", params_json); }
     virtual bool godot_result(int, Result&) { return false; }
+    // Nobody will ask for this answer.
+    virtual void godot_drop(int) {}
 };
 
 struct HttpResponse {
     int status = 0;
     std::string body;
     int retry_after_seconds = 0;
+    // The status of the service when our host replaced its answer (x-do-orig-status). 0 otherwise.
+    int original_status = 0;
+    bool too_large = false; // the answer was over the limit, status is 0 then
 };
+
+// Takes the two headers above from one "Name: value" line.
+void read_header(HttpResponse& response, const char* line, size_t size);
 
 struct HttpRequest {
     std::string method;
@@ -71,6 +84,7 @@ struct HttpRequest {
     std::string authorization;
     std::map<std::string, std::string> headers;
     int attempt = 0;
+    int timeout_seconds = 60;
 };
 
 using HttpSend = std::function<HttpResponse(const HttpRequest&)>;
@@ -79,6 +93,17 @@ using HttpSend = std::function<HttpResponse(const HttpRequest&)>;
 using HttpStart = std::function<bool(const HttpRequest&, std::function<void(const HttpResponse&)>)>;
 // A platform socket. Return false when this build cannot open one; the client then uses HTTPS.
 using SocketSend = std::function<bool(const std::string& url, const std::string& protocols, const std::string& outbound, std::string& inbound)>;
+
+// One connection to the lobby. open() returns at once and may work on another thread; next() gives out what happened,
+// once. After close() nothing of the old connection comes any more, and open() may be called again.
+class LobbySocket {
+public:
+    virtual ~LobbySocket() = default;
+    virtual bool open(const std::string& url) = 0;
+    virtual bool send(const std::string& text) = 0;
+    virtual bool next(SocketEvent& out) = 0;
+    virtual void close() = 0;
+};
 
 int spec_count();
 const Spec& spec_at(int index);
@@ -111,9 +136,12 @@ struct SapiAttempt {
     int delay_ms = 0;
 };
 
-SapiAttempt sapi_attempt(int status, int attempt, int max_retries);
+// Our host sends a 504 in place of the service's 503 and names the 503 in a header. Any other answer of 500 or
+// higher can come after the script changed something, so it is not sent again.
+SapiAttempt sapi_attempt(int status, int attempt, int max_retries, int original_status = 0);
 std::string new_idempotency_key();
 std::string new_random_hex32();
+std::string base64(const std::string& in);
 
 struct Envelope {
     int v = 1;
@@ -175,6 +203,12 @@ struct EventBatch;
 // The last bug report. A network thread may finish it, so it has its own lock.
 struct BugReport;
 
+// One call that is answered later, from its start until the game took the answer.
+struct SapiCall;
+
+// The way into the lobby and the connection to it.
+struct LobbyLink;
+
 struct BugText {
     std::string message;
     std::string version;
@@ -203,10 +237,14 @@ public:
     void set_listener(std::function<void(const std::string&, const std::string&)> listener);
     void set_socket(SocketSend socket);
     void set_http(HttpStart http);
+    // Not owned. nullptr: this platform has no connection to the lobby.
+    void set_lobby_socket(LobbySocket* socket);
     // Gets one line for each event in test mode. The bool is true for a warning.
     void set_log(std::function<void(bool, const std::string&)> log);
     // A debug engine is what the Defold editor runs. Its events are tests, unless configure_analytics says otherwise.
     void set_debug_engine(bool debug);
+    // false: nothing goes out that holds the login or a token of the player, because nobody checks who the server is.
+    void set_login_allowed(bool allowed) { login_allowed_ = allowed; }
     void update(int64_t now_ms = 0);
     // The game closes normally. Ends the running session, so that the next start does not take it for a killed run.
     void close(int64_t now_ms = 0);
@@ -217,18 +255,35 @@ public:
     void set_storage_dir(const std::string& dir);
     std::string storage_dir() const { return storage_dir_; }
     void emit(const std::string& event, const std::string& json);
+    // Like emit, but the listener is called in the next update().
+    void emit_later(const std::string& event, const std::string& json);
     static bool known_event(const std::string& event);
 
 private:
     Result connect_dispatch(const CallInput& in);
     Result connect_lobby(const CallInput& in);
+    Result start_lobby(const CallInput& in);
+    void step_lobby(int64_t now_ms);
+    void ask_lobby_service(int64_t now_ms);
+    void take_lobby_answer(int64_t now_ms);
+    void take_lobby_message(const std::string& text, int64_t now_ms);
+    std::string send_lobby(const std::string& op, const std::string& payload, int64_t now_ms);
+    void drop_lobby(const Result& why, const std::string& reason = "");
     Result analytics_dispatch(const CallInput& in);
     Result report_bug(const CallInput& in, Host* host);
     Result bug_report_result(Host* host);
+    Result sapi_request(const std::string& args_json, SapiCall& call) const;
+    Result start_sapi(const CallInput& in, Host* host);
+    Result start_page_call(Host* host, const std::string& method, const std::string& params);
+    void ask_page(SapiCall& call, Host* host);
+    bool room_for_call(Host* host);
+    void step_sapi(SapiCall& call, int64_t now_ms);
+    Result sapi_result(const CallInput& in, Host* host);
     HttpRequest bug_request(const BugText& bug, const std::string& picture, const std::string& type, const std::string& id, bool signed_in) const;
     std::string saved_bug_file(int slot) const;
     bool read_saved_bug(const std::string& path, int64_t now_sec, SavedBug& out) const;
     std::string bug_owner() const;
+    bool can_send_login() const { return login_allowed_ && !connect_jwt_.empty(); }
     Result save_bug_report(const CallInput& in);
     Result saved_bug_reports(const CallInput& in, bool clear);
     void send_saved_bugs(int64_t now_ms);
@@ -269,7 +324,11 @@ private:
     std::string game_uid_for_events() const { return app_id_.empty() ? connect_game_uid_ : app_id_; }
 
     HttpSend send_;
+    bool can_wait_ = false; // send_ is a real sender. Defold has none: a game must not stand still.
     HttpStart http_;
+    std::vector<std::shared_ptr<SapiCall>> sapi_calls_;
+    int next_sapi_id_ = 1;
+    int account_ = 0; // counts sign-ins and sign-outs
     std::function<void(bool, const std::string&)> log_;
     std::shared_ptr<EventBatch> sending_;
     int64_t last_send_ms_ = 0;
@@ -286,6 +345,9 @@ private:
     int picture_height_ = 0;
     bool native_ready_ = false;
     SocketSend socket_;
+    LobbySocket* lobby_socket_ = nullptr;
+    std::shared_ptr<LobbyLink> link_;
+    std::deque<std::pair<std::string, std::string>> events_;
     TokenCache tokens_;
     LobbySession lobby_;
     std::function<void(const std::string&, const std::string&)> listener_;
@@ -293,6 +355,7 @@ private:
     std::string device_uid_;
     std::string connect_cid_;
     std::string connect_secret_;
+    bool login_allowed_ = true;
     std::string connect_jwt_;
     std::string connect_game_uid_;
 

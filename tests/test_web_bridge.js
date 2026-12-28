@@ -101,3 +101,21 @@ test("a page that does not know its session still gets the bug report, once", ()
     assert.equal(page.reports.length, 1);
     assert.equal(load("https://game.play.blazium.online").library.BlaziumGames_StartReport("{}"), 0);
 });
+
+test("each call of the page keeps its own answer until the game takes it or drops it", () => {
+    const waiting = [];
+    const { library } = load("https://game.play.blazium.online", {
+        godotCall(method, params, done) { waiting.push({ method, params, done }); },
+    });
+    const first = library.BlaziumGames_Start("player.ownership", "{}");
+    const second = library.BlaziumGames_Start("lobby.send", '{"action_id":"move"}');
+    assert.equal(library.BlaziumGames_Result(first), 0);
+    waiting[1].done('{"ok":true,"data":{"request_id":"2"}}');
+    assert.equal(library.BlaziumGames_Result(first), 0);
+    assert.equal(library.BlaziumGames_Result(second).text, '{"ok":true,"data":{"request_id":"2"}}');
+    assert.equal(library.BlaziumGames_Result(second), 0);
+    library.BlaziumGames_Drop(first);
+    waiting[0].done('{"ok":true}');
+    assert.equal(library.BlaziumGames_Result(first), 0);
+    assert.equal(load("https://game.play.blazium.online").library.BlaziumGames_Start("time.now", "{}"), 0);
+});

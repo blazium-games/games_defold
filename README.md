@@ -15,6 +15,15 @@ The dependency entry for a project with no other libraries is shown below. When 
 dependencies#0 = https://github.com/blazium-games/games_defold/releases/latest/download/blazium-games.zip
 ```
 
+On Windows, Linux and Android, set `network.ssl_certificates` in `game.project` to `/builtins/ca-certificates/cacert.pem`. Without it, Defold encrypts the connection but does not check who the server is, and someone on the same network could read the player's login. Leave it empty in builds for macOS and iOS: up to Defold 1.14.2 every HTTPS request fails there when it is set (Defold issue 14120). The server is not checked on those two systems.
+
+```ini
+[network]
+ssl_certificates = /builtins/ca-certificates/cacert.pem
+```
+
+The log of a debug build then says `SSL verification enabled`. Without that line, the check is off. A debug build writes a warning once at the start when the setting is missing, and on macOS and iOS when it is set.
+
 The Lua tables are available on startup. To check installation without an account or sending data, put this in a script. You can also open the included `game.project` and build the [example](example/example.script).
 
 ```lua
@@ -24,20 +33,160 @@ function init(self)
 end
 ```
 
-Projects moving from an engine with Blazium built in should switch to the official editor and remove any old local copy of `blazium_games` before adding the dependency. Keep existing Lua calls. The API includes `blazium.games`, `blazium.lobby`, `blazium.ice`, `blazium.sapi`, `blazium.service` and `blazium.set_listener`.
+Projects moving from an engine with Blazium built in should switch to the official editor and remove any old local copy of `blazium_games` before adding the dependency. Keep existing Lua calls. The API includes `blazium.games`, `blazium.lobby`, `blazium.ice`, `blazium.sapi`, `blazium.service` and `blazium.set_listener`. Not all of them work on every platform, see below.
+
+### What works where
+
+| | HTML5 on the play page | Windows and Linux with the native library | Desktop and phones without the library |
+|---|---|---|---|
+| Analytics, bug reports | yes | yes | yes |
+| `blazium.sapi` | yes | yes | yes. Without `anonymous = true` it needs a session from `restore_session` |
+| Sign-in with `start_login` | the page signs the player in | yes | no, `not_supported` |
+| `create_lobby`, `join_lobby`, `leave_lobby` | no | yes | yes. The player needs a session from `restore_session` |
+| `send_action`, `send_chat`, `set_ready`, `kick`, `start_game`, `get_lobby_data` | yes, the page sends them | yes | yes |
+
+A call that ends with `not_supported` sent nothing. On macOS and iOS, the calls for a signed-in player are off at first, see [below](#macos-and-ios).
 
 The extension uses the public Defold SDK. CI tests Defold 1.14.2. Analytics and guest bug reports use game and build identifiers. Desktop launcher features use the optional `blazium_api64.dll` or `libblazium_api.so` when available. On HTML5, the Blazium play page provides `window.Blazium` and the token endpoint. Scoped tokens stay on the current HTTPS game page under `play.blazium.online` or the current Discord activity proxy. A standalone browser page cannot supply player account features without that host.
 
 When `blazium.games.request_scoped_token` succeeds, the token is `result.data.token` on every platform. In version 1.0.0 it was `result.data.data.token` on desktop and phones, and that still works.
 
+### macOS and iOS
+
+Defold does not check there who the server is (Defold issue 14120). So the extension sends neither the login nor a token of the player on these two systems:
+
+- The lobby answers `SERVER_NOT_CHECKED`, and so does `blazium.sapi.invoke` without `anonymous = true`. Nothing is sent. Anonymous calls work.
+- A bug report goes without the account of the player. It needs the `app_id` and `build_id` from `configure_analytics`, the picture may be 2 MiB, and you do not see which player wrote it.
+- Events need the `app_id` and `build_id` too.
+- `logout` forgets the login on the device and does not tell the service.
+
+You can turn all of this on if you accept that someone on the same network could read the login of your players:
+
+```ini
+[blazium_games]
+apple_unchecked_login = 1
+```
+
 ### Games with the native library
 
-Put `blazium_api64.dll` or `libblazium_api.so` and your `game.blaze` next to the game, then call `blazium.games.init()` once. After that the library signs the player in, keeps the session and gives the tokens. If `init` fails, the extension connects by itself, as in a game without the library.
+Put `blazium_api64.dll` or `libblazium_api.so` and your `game.blaze` next to the game, then call `blazium.games.init()` once. After that the library signs the player in, keeps the session and gives the tokens. Without the library, `start_login` answers `not_supported` on desktop and phones.
 
 - `start_login()` returns at once. Call `is_signed_in()` about twice a second: `result.data.signed_in` says when it is done. Until then `result.data.login` has the `state` and the `login_url` to show.
 - `set_stat({ slug = "wins", value = 3 })`, `unlock_achievement({ slug = "first_win" })` and the other calls take the same names as the service.
 - `not_supported` means that the library has no such function, and `library_too_old` that your copy misses one.
 - Up to version 1.1.0 most of these calls failed with `library_not_loaded` although the library was there.
+
+### Answers in the browser
+
+The play page answers each call later. There, a call gives back `pending = true` and an `id`. Ask for the answer in `update` with `blazium.games.result(id)`; `blazium.lobby.result`, `blazium.ice.result` and `blazium.service.result` are the same function.
+
+```lua
+local answer = json.decode(blazium.games.ownership())
+if answer.ok and answer.data.pending then
+    self.ownership_call = answer.data.id
+end
+-- in update:
+local result = json.decode(blazium.games.result(self.ownership_call))
+if not (result.ok and result.data.pending) then
+    self.ownership_call = nil -- each answer is given once
+end
+```
+
+- On desktop and phones these calls answer at once, without `pending`. The check above fits both.
+- You do not have to ask. `track` and the other events go out in any case.
+- The consent window, `request_scoped_token` and `bug_report_result` work as before.
+- Up to version 1.1.3 the calls went out, but the game always got the error `TIMEOUT`.
+
+### Events
+
+```lua
+blazium.set_listener(function(self, event, data)
+    if event == "lobby.message" then
+        local message = json.decode(data)
+        print(message.op)
+    end
+end)
+```
+
+- There is one listener for the game. A new one takes the place of the old one, and `set_listener(nil)` takes it away.
+- `data` is JSON text. The listener runs in the update of the extension, never in the middle of another script.
+- In the browser, the play page sends events such as `auth.changed`, `focus.lost`, `net.offline` and `lobby.message`.
+- Up to version 1.1.3 `set_listener` answered `ok`, but the function was never called.
+
+### Lobby on desktop and phones
+
+```lua
+function init(self)
+    blazium.set_listener(function(self, event, data)
+        local message = json.decode(data)
+        if event == "lobby.message" then
+            print(message.op) -- what the server of the lobby says
+        elseif event == "lobby.closed" then
+            print("The lobby is gone: " .. message.reason) -- connection_lost or account_changed
+        end
+    end)
+    local started = json.decode(blazium.lobby.create_lobby({ lobby_type = "duel", max_players = 2 }))
+    self.lobby_call = started.ok and started.data.id
+end
+
+function update(self, dt)
+    if self.lobby_call then
+        local result = json.decode(blazium.lobby.result(self.lobby_call))
+        if not (result.ok and result.data.pending) then
+            self.lobby_call = nil -- each answer is given once
+            if result.ok then
+                blazium.lobby.send_action({ action_id = "move", params = { x = 1 } })
+            else
+                print(result.error.code .. " " .. result.error.message)
+            end
+        end
+    end
+end
+```
+
+- `create_lobby`, `join_lobby` and `list_lobbies` return at once with an `id`. Ask for the answer in `update`. While the game enters a lobby, a second call of this kind gets `BUSY`.
+- `create_lobby` takes `lobby_type`, `name`, `max_players`, `password` and `tags`. `join_lobby` takes `lobby_id` and `password`.
+- The actions, such as `send_action` and `send_chat`, return the `request_id`. The answer of the server comes to the listener as `lobby.message` with the same number in `id`. Without a lobby they get `NO_LOBBY`.
+- `is_open`, `current_lobby_id` and `my_peer_id` say where the player is.
+- When the connection is lost, the listener gets `lobby.closed`. The extension does not join again by itself: call `join_lobby` with the `lobby` from the event.
+- The player is in one lobby at a time. `leave_lobby` and the end of the game close the connection.
+- The lobby server gets a ticket for this one connection. The login of the player goes only to `api.blazium.online`.
+- What [Install](#install) says about `network.ssl_certificates` is true for the lobby too, with the difference for macOS and iOS.
+- Up to version 1.1.3 these calls sent nothing on desktop and phones.
+
+## Scripted API
+
+`blazium.sapi.invoke` calls a [logic of your game](https://docs.blazium.games/scripted-api). It returns at once, on every platform. Ask for the answer in `update`:
+
+```lua
+function init(self)
+    local started = json.decode(blazium.sapi.invoke({ logic = "submit_score", body = { score = 1200 } }))
+    self.call = started.ok and started.data.id
+end
+
+function update(self, dt)
+    if self.call then
+        local result = json.decode(blazium.sapi.result(self.call))
+        if not (result.ok and result.data.pending) then
+            self.call = nil -- each answer is given once
+            print(result.ok and result.data.body.best or result.error.code)
+        end
+    end
+end
+```
+
+[example/scripted_api.script](example/scripted_api.script) is the same with all errors shown.
+
+- `invoke` takes `logic`, `method` (`POST` when left out), `body` (a table, up to 64 KiB), `query` (a table), `anonymous`, `channel` (`stable` when left out), `build_id` and `idempotency_key`. `GET` and `DELETE` use `query` instead of `body`. `call_logic` is the same function.
+- The game is the one from the library, `restore_session` or `configure_analytics`. You can also give `game_uid`.
+- The answer has `status` and `body`. An error has `code`, `message` and `retryable`, and `key` and `status` when the service answered. `key` is the reason that your script gave, such as `not_enough_coins`.
+- The codes are the same as in the browser: `AUTH_REQUIRED`, `RATE_LIMITED`, `FEATURE_OFF`, `BAD_REQUEST`, `SERVER_ERROR` and `NETWORK`. Errors of the native library keep their own codes.
+- On Windows, Linux and Android, set `network.ssl_certificates` in `game.project` to `/builtins/ca-certificates/cacert.pem`. Without it, Defold encrypts the connection but does not check who the server is, and someone on the same network could read the player's login. Leave it empty in builds for macOS and iOS: up to Defold 1.14.2 every HTTPS request fails there when it is set (Defold issue 14120). The server is not checked on those two systems.
+- The extension gets a short token for this game and sends only that. The player's login never goes to the Scripted API.
+- After 429, 503 or no answer in 15 seconds it tries up to three more times, with the same `Idempotency-Key`, so a write counts once. Any other error from 500 on is not repeated, because your script may have changed something already. Give your own `idempotency_key` (16 to 128 characters) when the same write may start again later.
+- `get_public_config({ channel = "stable" })` reads the public config values in the same way.
+- Up to 32 calls can wait at the same time.
+- Up to version 1.1.3 these calls sent nothing on desktop and phones, and in the browser the answer did not reach Lua.
 
 ## Analytics, persistent queue and Lua tables
 
@@ -166,6 +315,8 @@ python3 tools/package.py
 python3 -m unittest discover -s tests -p test_package.py
 python3 tools/build_consumer.py /path/to/bob.jar x86_64-linux --smoke
 ```
+
+`tools/test_sapi.py` calls the Scripted API from a real engine, with a local server in place of the service.
 
 `tools/test_form.py` uses the form in a real engine on a virtual screen, with a local server in place of the service. The checks on GitHub show how to set it up.
 

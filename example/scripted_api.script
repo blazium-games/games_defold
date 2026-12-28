@@ -1,0 +1,33 @@
+-- Sends a score to your game's Scripted API and prints the answer. Add this file to a game object to try it.
+-- Your game needs a logic with the name submit_score: https://docs.blazium.games/scripted-api
+-- The player has to be signed in. For a logic with auth = "anonymous", add anonymous = true to the call.
+
+local function submit_score(self, score)
+    -- Returns at once. The answer comes some frames later, also in the browser.
+    local started = json.decode(blazium.sapi.invoke({ logic = "submit_score", body = { score = score } }))
+    if started.ok then
+        self.call = started.data.id
+    else
+        print("The score was not sent: " .. started.error.code .. " " .. started.error.message)
+    end
+end
+
+function init(self)
+    submit_score(self, 1200)
+end
+
+function update(self, dt)
+    if not self.call then
+        return
+    end
+    local result = json.decode(blazium.sapi.result(self.call))
+    if result.ok and result.data.pending then
+        return
+    end
+    self.call = nil -- each answer is given once
+    if result.ok then
+        print("The score arrived. Best score: " .. tostring(result.data.body.best))
+    else
+        print("The score was refused: " .. result.error.code .. " " .. tostring(result.error.key) .. " " .. result.error.message)
+    end
+end

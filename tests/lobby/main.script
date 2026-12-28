@@ -1,0 +1,83 @@
+-- Talks to the server of tools/test_lobby.py and prints each answer with the number of frames that ran until then.
+local game = "11111111-1111-4111-8111-111111111111"
+
+-- One step after the other. Each starts a call and names its answer.
+local steps = {
+    { name = "created", call = function() return blazium.lobby.create_lobby({ lobby_type = "duel", tags = { mode = "fast" } }) end },
+    { name = "joined", call = function() return blazium.lobby.join_lobby({ lobby_id = "L5", password = "pw" }) end },
+    { name = "refused", call = function() return blazium.lobby.join_lobby({ lobby_id = "L6" }) end },
+    { name = "again", call = function() return blazium.lobby.create_lobby({ lobby_type = "duel" }) end },
+}
+
+local function start(self)
+    self.step = self.step + 1
+    self.frames = 0
+    local before = socket.gettime()
+    local text = steps[self.step].call()
+    local started = json.decode(text)
+    assert(started.ok and started.data.pending, text)
+    assert(socket.gettime() - before < 0.2, "the game stood still")
+    self.call = started.data.id
+end
+
+local function act(args)
+    local text = blazium.lobby.send_action(args)
+    assert(json.decode(text).ok, text)
+end
+
+local function heard(self, event, data)
+    local message = json.decode(data)
+    if event == "lobby.closed" then
+        print("TEST heard closed " .. message.reason .. " " .. message.lobby)
+        assert(not json.decode(blazium.lobby.is_open()).data.open)
+        start(self) -- the server refuses this one
+    elseif event == "lobby.message" and message.op == "moved" then
+        print("TEST heard moved " .. #message.payload.text .. " " .. message.payload.length)
+        local before = socket.gettime()
+        assert(json.decode(blazium.lobby.leave_lobby()).ok)
+        assert(socket.gettime() - before < 0.2, "the game stood still")
+        start(self)
+    end
+end
+
+function init(self)
+    assert(json.decode(blazium.lobby.send_action({ action_id = "move" })).error.code == "NO_LOBBY")
+    blazium.games.restore_session({ token = "login-1", game_uid = game })
+    blazium.set_listener(heard)
+    self.step = 0
+    start(self)
+end
+
+function update(self, dt)
+    self.frames = self.frames + 1
+    if self.quit then
+        self.quit = self.quit - 1
+        if self.quit == 0 then
+            sys.exit(0) -- with an open lobby
+        end
+    end
+    if not self.call then
+        return
+    end
+    local text = blazium.lobby.result(self.call)
+    local result = json.decode(text)
+    if result.ok and result.data.pending then
+        return
+    end
+    self.call = nil
+    local name = steps[self.step].name
+    print("TEST " .. name .. " frames " .. self.frames .. " " .. text)
+    if name == "created" and not result.ok then
+        print("TEST end") -- with --strangers
+        self.quit = 5
+    elseif name == "created" then
+        act({ action_id = "move", params = { text = string.rep("y", 70000) } })
+    elseif name == "joined" then
+        act({ action_id = "cut" })
+    elseif name == "refused" then
+        start(self)
+    else
+        print("TEST end")
+        self.quit = 5
+    end
+end

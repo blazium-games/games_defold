@@ -25,6 +25,7 @@ char* BlaziumGames_Call(const char* method, const char* params);
 int BlaziumGames_Start(const char* method, const char* params);
 int BlaziumGames_StartReport(const char* params);
 char* BlaziumGames_Result(int id);
+void BlaziumGames_Drop(int id);
 char* BlaziumGames_Token(const char* url, const char* audience);
 void BlaziumGames_Listen(void (*callback)(const char* name, const char* json));
 }
@@ -34,7 +35,8 @@ namespace {
 blazium::Client g_Client;
 
 void OnEvent(const char* name, const char* json) {
-    g_Client.emit(name ? name : "", json ? json : "{}");
+    // Not at once: the page may send this while a script of the game runs.
+    g_Client.emit_later(name ? name : "", json ? json : "{}");
 }
 
 class PageHost : public blazium::Host {
@@ -57,6 +59,7 @@ public:
         out = Parse(text);
         return true;
     }
+    void godot_drop(int id) override { BlaziumGames_Drop(id); }
     blazium::Result post_token(const std::string& url, const std::string& audience) override {
         return Parse(BlaziumGames_Token(url.c_str(), audience.c_str()));
     }
@@ -86,7 +89,13 @@ static dmExtension::Result Initialize(dmExtension::Params* params) {
     return dmExtension::RESULT_OK;
 }
 
+static dmExtension::Result Update(dmExtension::Params*) {
+    g_Client.update();
+    return dmExtension::RESULT_OK;
+}
+
 static dmExtension::Result Finalize(dmExtension::Params*) {
+    g_Client.close();
     BlaziumGames_WatchPicture(0);
     BlaziumGames_SetRuntime(0, 0, false);
     return dmExtension::RESULT_OK;
@@ -95,6 +104,7 @@ static dmExtension::Result Finalize(dmExtension::Params*) {
 static dmExtension::Result RegisterExtension(dmExtension::HExtension extension) {
     dmExtension::SetInitializeFn(extension, Initialize);
     BlaziumGames_RegisterPicture(extension);
+    dmExtension::SetUpdateFn(extension, Update);
     dmExtension::SetFinalizeFn(extension, Finalize);
     return dmExtension::RESULT_OK;
 }
