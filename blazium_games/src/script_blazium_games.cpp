@@ -91,6 +91,10 @@ static dmExtension::Result Initialize(dmExtension::Params* params) {
         });
     }
     g_Client.set_lobby_socket(BlaziumGames_LobbySocket());
+#ifdef __APPLE__
+    // Defold checks no server there (its issue 14120), so the login of the player stays on the device unless the game wants otherwise.
+    g_Client.set_login_allowed(dmConfigFile::GetInt(params->m_ConfigFile, "blazium_games.apple_unchecked_login", 0) == 1);
+#endif
 #ifdef DM_DEBUG
     g_Client.set_debug_engine(true);
     const char* certificates = dmConfigFile::GetString(params->m_ConfigFile, "network.ssl_certificates", "");

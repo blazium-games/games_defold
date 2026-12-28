@@ -243,6 +243,8 @@ public:
     void set_log(std::function<void(bool, const std::string&)> log);
     // A debug engine is what the Defold editor runs. Its events are tests, unless configure_analytics says otherwise.
     void set_debug_engine(bool debug);
+    // false: nothing goes out that holds the login or a token of the player, because nobody checks who the server is.
+    void set_login_allowed(bool allowed) { login_allowed_ = allowed; }
     void update(int64_t now_ms = 0);
     // The game closes normally. Ends the running session, so that the next start does not take it for a killed run.
     void close(int64_t now_ms = 0);
@@ -281,6 +283,7 @@ private:
     std::string saved_bug_file(int slot) const;
     bool read_saved_bug(const std::string& path, int64_t now_sec, SavedBug& out) const;
     std::string bug_owner() const;
+    bool can_send_login() const { return login_allowed_ && !connect_jwt_.empty(); }
     Result save_bug_report(const CallInput& in);
     Result saved_bug_reports(const CallInput& in, bool clear);
     void send_saved_bugs(int64_t now_ms);
@@ -352,6 +355,7 @@ private:
     std::string device_uid_;
     std::string connect_cid_;
     std::string connect_secret_;
+    bool login_allowed_ = true;
     std::string connect_jwt_;
     std::string connect_game_uid_;
 

@@ -909,6 +909,13 @@ int main() {
         expect(result.ok && has(result.data_json, "bug_2"), "stored for the player");
         expect(sent.back().url == "https://api.blazium.online/api/v1/games/" + app + "/bugs" && sent.back().authorization == "Bearer player-jwt", "player route");
 
+        // On macOS and iOS nobody checks who the server is, so the report goes without the account.
+        bugs.set_login_allowed(false);
+        result = bugs.call(games("report_bug", "{\"message\":\"m\"}"), nullptr);
+        expect(result.ok && sent.back().url == "https://api.blazium.online/api/v1/public/bugs" && sent.back().authorization.empty() &&
+                   !has(sent.back().body, "player-jwt"), "the guest route in place of the player route");
+        bugs.set_login_allowed(true);
+
         // The play session goes along only while it runs and after a yes to usage events.
         auto session = [&](const char* step) {
             sent.clear();
@@ -1074,6 +1081,40 @@ int main() {
             game.update(start + i);
         }
         expect(sent.size() == 1 && waiting(game, 1), "another player does not send it");
+        // Where the login may not go out, the report of the player waits, and a new one is saved without the account.
+        const auto sent_before = sent;
+        game.set_login_allowed(false);
+        game.call(games("restore_session", "{\"token\":\"" + one + "\"}", start), nullptr);
+        sent.clear();
+        for (int i = 0; i < 5; ++i) {
+            game.update(start + i);
+        }
+        expect(sent.empty() && waiting(game, 1), "the player's report still waits");
+        expect(game.call(games("save_bug_report", "{\"message\":\"no name\",\"report_id\":\"fedcba9876543210\"}", start), nullptr).ok && waiting(game, 2), "saved");
+        game.call(games("report_bug", "{\"message\":\"now\"}", start), nullptr);
+        game.call(games("bug_report_result", "{}", start), nullptr);
+        for (int i = 0; i < 5; ++i) {
+            game.update(start + i);
+        }
+        expect(sent.size() == 2 && sent[1].idempotency_key == "fedcba9876543210" && sent[1].authorization.empty() && waiting(game, 1), "and sent without it");
+        {
+            blazium::Client player;
+            player.set_storage_dir((dir / "player").string());
+            player.set_login_allowed(false);
+            sent.clear();
+            player.set_http([&](const blazium::HttpRequest& request, std::function<void(const blazium::HttpResponse&)>) { sent.push_back(request); return true; });
+            player.call(games("restore_session", "{\"token\":\"" + one + "\",\"game_uid\":\"" + app + "\"}", start), nullptr);
+            player.call(games("set_consent", "{\"analytics\":true}", start), nullptr);
+            player.call(games("track", "{\"name\":\"jump\"}", start), nullptr);
+            expect(player.call(games("flush", "{}", start), nullptr).code == "BAD_REQUEST" && sent.empty(), "events without a build id would need the login");
+            player.set_login_allowed(true);
+            player.call(games("flush", "{}", start), nullptr);
+            expect(sent.size() == 1 && sent[0].authorization == "Bearer " + one, "they go out when the developer turned it on");
+        }
+        game.set_login_allowed(true);
+        sent = sent_before;
+        game.call(games("restore_session", "{\"token\":\"" + two + "\"}", start), nullptr);
+        game.update(start);
         game.call(games("restore_session", "{\"token\":\"" + one + "\"}", start), nullptr);
         reply.status = 403;
         reply.body = "{\"error\":{\"message\":\"this account cannot send reports\"}}";

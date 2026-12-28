@@ -510,12 +510,27 @@ void what_goes_wrong() {
     }
 }
 
+// On macOS and iOS nobody checks who the server is. The login and the tokens stay on the device.
+void server_not_checked() {
+    Game game;
+    game.client.set_login_allowed(false);
+    for (const char* name : {"create_lobby", "join_lobby", "list_lobbies", "subscribe_lobbies", "send_action", "send_chat"}) {
+        expect(game.lobby(name, "{\"lobby_type\":\"duel\",\"lobby_id\":\"L1\"}").code == "SERVER_NOT_CHECKED", std::string(name) + " sends nothing");
+    }
+    expect(game.asked.empty() && game.pipe.urls.empty(), "no request and no connection");
+    expect(game.lobby("is_open").ok && game.lobby("leave_lobby").ok, "what sends nothing still answers");
+    game.client.set_login_allowed(true);
+    game.create();
+    expect(game.pipe.up, "the developer turned it on");
+}
+
 } // namespace
 
 int main() {
     frames();
     into_a_lobby();
     what_goes_wrong();
+    server_not_checked();
     if (g_failures != 0) {
         std::cerr << g_failures << " failure(s)\n";
         return EXIT_FAILURE;

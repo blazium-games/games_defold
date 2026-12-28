@@ -403,6 +403,22 @@ void headers() {
     expect(read("Content-Length: 503").original_status == 0 && read("junk").original_status == 0, "other headers");
 }
 
+// On macOS and iOS nobody checks who the server is. The login and the tokens stay on the device.
+void server_not_checked() {
+    Game game;
+    game.client.set_login_allowed(false);
+    const blazium::Result refused = game.call("sapi", "invoke", "{\"logic\":\"score\"}");
+    expect(refused.code == "SERVER_NOT_CHECKED" && !refused.retryable && game.sent.empty(), "a call for the player sends nothing");
+    expect(game.call("sapi", "invoke", "{\"logic\":\"open\",\"method\":\"GET\",\"anonymous\":true}").ok && game.sent.size() == 1 &&
+               game.sent[0].authorization.empty(), "an anonymous call still works, without a token");
+    expect(game.call("games", "logout", "{}").ok && game.sent.size() == 1, "logout forgets the login here and sends it nowhere");
+
+    Game open;
+    open.client.set_login_allowed(true);
+    expect(open.call("sapi", "invoke", "{\"logic\":\"score\"}").ok && open.sent.size() == 1 && open.sent[0].authorization == "Bearer login-1", "the developer turned it on");
+    expect(open.call("games", "logout", "{}").ok && open.sent.back().url == "https://api.blazium.online/api/v1/private/logout", "and logout reaches the service");
+}
+
 } // namespace
 
 int main() {
@@ -411,6 +427,7 @@ int main() {
     errors();
     nothing_sent();
     anonymous_and_many();
+    server_not_checked();
     one_token();
     in_the_browser();
     other_page_calls();

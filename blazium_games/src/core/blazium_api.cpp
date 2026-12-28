@@ -1710,7 +1710,7 @@ void Client::update(int64_t now_ms) {
     if (!editor_test_ && queue_.size() < flush_threshold_ && now_ms - last_send_ms_ < 60000) {
         return;
     }
-    if ((game_uid_for_events().empty() || build_id_.empty()) && connect_jwt_.empty()) {
+    if ((game_uid_for_events().empty() || build_id_.empty()) && !can_send_login()) {
         return;
     }
     flush_analytics_queue(now_ms, false);
@@ -1762,7 +1762,7 @@ Result Client::flush_analytics_queue(int64_t now_ms, bool force) {
         ss << "{\"sent\":0,\"accepted\":0,\"rejected\":0,\"queued\":" << queue_.size() << ",\"backoff\":true}";
         return ok_data(ss.str());
     }
-    if ((game_uid_for_events().empty() || build_id_.empty()) && connect_jwt_.empty()) {
+    if ((game_uid_for_events().empty() || build_id_.empty()) && !can_send_login()) {
         return fail("BAD_REQUEST", "app_id and build_id are required to flush analytics");
     }
 
@@ -2670,6 +2670,8 @@ void native_forget_tokens() {
 }
 
 const char* const kNeedsLibrary = "without the blazium_api library this works on HTML5 only";
+constexpr const char* kServerNotChecked =
+    "nothing was sent: on macOS and iOS Defold does not check who the server is. The README says how to turn these calls on anyway";
 
 } // namespace
 
@@ -2761,7 +2763,9 @@ Result Client::connect_dispatch(const CallInput& in) {
         return ok_data(std::string("{\"jwt\":\"") + connect_jwt_ + "\"}");
     }
     if (in.table == "games" && in.name == "logout") {
-        if (http_) {
+        if (!login_allowed_) {
+            // The service never got this login from here.
+        } else if (http_) {
             HttpRequest leave;
             leave.method = "POST";
             leave.url = "https://api.blazium.online/api/v1/private/logout";
@@ -3229,6 +3233,9 @@ bool Client::read_saved_bug(const std::string& path, int64_t now_sec, SavedBug& 
 
 // Who wrote a saved report. Empty for a guest.
 std::string Client::bug_owner() const {
+    if (!login_allowed_) {
+        return ""; // the report goes without an account
+    }
     const std::string user = token_user(connect_jwt_);
     return user.empty() ? "" : sha256_hex("bug:v1:" + game_uid() + ":" + user);
 }
@@ -3248,7 +3255,7 @@ Result Client::save_bug_report(const CallInput& in) {
     };
     const std::string build = value("build_id", build_id_);
     const std::string owner = bug_owner();
-    if (!connect_jwt_.empty() && owner.empty()) {
+    if (can_send_login() && owner.empty()) {
         return fail("NOT_SAVED", "the account of the player is not known"); // never send it as a guest's
     }
     if (game_uid().empty() || (owner.empty() && build.empty())) {
@@ -3506,7 +3513,7 @@ Result Client::report_bug(const CallInput& in, Host* host) {
         }
     }
 
-    const bool signed_in = !connect_jwt_.empty() && !game_uid().empty();
+    const bool signed_in = can_send_login() && !game_uid().empty();
     if (!signed_in && (game_uid().empty() || build.empty())) {
         return fail("BAD_REQUEST", "call configure_analytics with app_id and build_id, or sign in, before report_bug");
     }
@@ -4015,6 +4022,9 @@ Result Client::start_sapi(const CallInput& in, Host* host) {
         if (!good.ok) {
             return good;
         }
+        if (!call->anonymous && !login_allowed_) {
+            return fail("SERVER_NOT_CHECKED", kServerNotChecked);
+        }
         if (!call->anonymous && !native_ready_ && connect_jwt_.empty()) {
             return fail("AUTH_REQUIRED", "nobody is signed in. A logic with auth = \"anonymous\" can be called with anonymous = true");
         }
@@ -4278,6 +4288,10 @@ Result Client::start_lobby(const CallInput& in) {
         }
         drop_lobby(fail("CANCELLED", "the game left the lobby"));
         return ok_data("{}");
+    }
+
+    if (!login_allowed_) {
+        return fail("SERVER_NOT_CHECKED", kServerNotChecked);
     }
 
     const std::string args = trim(in.args_json);

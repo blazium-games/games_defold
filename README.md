@@ -45,11 +45,27 @@ Projects moving from an engine with Blazium built in should switch to the offici
 | `create_lobby`, `join_lobby`, `leave_lobby` | no | yes | yes. The player needs a session from `restore_session` |
 | `send_action`, `send_chat`, `set_ready`, `kick`, `start_game`, `get_lobby_data` | yes, the page sends them | yes | yes |
 
-A call that ends with `not_supported` sent nothing.
+A call that ends with `not_supported` sent nothing. On macOS and iOS, the calls for a signed-in player are off at first, see [below](#macos-and-ios).
 
 The extension uses the public Defold SDK. CI tests Defold 1.14.2. Analytics and guest bug reports use game and build identifiers. Desktop launcher features use the optional `blazium_api64.dll` or `libblazium_api.so` when available. On HTML5, the Blazium play page provides `window.Blazium` and the token endpoint. Scoped tokens stay on the current HTTPS game page under `play.blazium.online` or the current Discord activity proxy. A standalone browser page cannot supply player account features without that host.
 
 When `blazium.games.request_scoped_token` succeeds, the token is `result.data.token` on every platform. In version 1.0.0 it was `result.data.data.token` on desktop and phones, and that still works.
+
+### macOS and iOS
+
+Defold does not check there who the server is (Defold issue 14120). So the extension sends neither the login nor a token of the player on these two systems:
+
+- The lobby answers `SERVER_NOT_CHECKED`, and so does `blazium.sapi.invoke` without `anonymous = true`. Nothing is sent. Anonymous calls work.
+- A bug report goes without the account of the player. It needs the `app_id` and `build_id` from `configure_analytics`, the picture may be 2 MiB, and you do not see which player wrote it.
+- Events need the `app_id` and `build_id` too.
+- `logout` forgets the login on the device and does not tell the service.
+
+You can turn all of this on if you accept that someone on the same network could read the login of your players:
+
+```ini
+[blazium_games]
+apple_unchecked_login = 1
+```
 
 ### Games with the native library
 
