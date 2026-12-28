@@ -52,7 +52,8 @@ struct Connection {
     dmThread::Thread thread = 0;
 };
 
-// Ends a wait of the thread in its socket. Defold has no call to cancel a handshake.
+// Ends a wait of the thread in its socket. Defold has no call to cancel a handshake. Only for the end of the game:
+// after the close on Windows, a new connection could get the number that the thread still uses.
 void Interrupt(Connection& connection, bool also_talking) {
     std::lock_guard<std::mutex> hold(connection.wire_lock);
     if (connection.wire == dmSocket::INVALID_SOCKET_HANDLE || (connection.talking && !also_talking)) {
@@ -78,14 +79,15 @@ void CloseWire(Connection& connection) {
 }
 
 // Connects without a wait that nobody can end: Defold's own Dial has one.
-// reached: a server took the connection, so another address does not help.
-dmSSLSocket::Socket Dial(Connection& connection, bool ipv4, Clock::time_point end, bool& reached) {
-    const auto left = [end] {
-        return std::chrono::duration_cast<std::chrono::microseconds>(end - Clock::now()).count();
+// connect_end: until then a server must take the connection. reached: one did, so another address does not help.
+dmSSLSocket::Socket Dial(Connection& connection, bool ipv4, Clock::time_point connect_end, Clock::time_point end, bool& reached) {
+    const auto left = [](Clock::time_point until) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(until - Clock::now()).count();
     };
     dmSocket::Address address;
-    if (connection.stop || left() <= 0 ||
-        dmSocket::GetHostByNameT(connection.host.c_str(), &address, static_cast<uint64_t>(left()), &connection.cancel, ipv4, !ipv4) != dmSocket::RESULT_OK) {
+    const int64_t look_up = left(connect_end);
+    if (connection.stop || look_up <= 0 ||
+        dmSocket::GetHostByNameT(connection.host.c_str(), &address, static_cast<uint64_t>(look_up), &connection.cancel, ipv4, !ipv4) != dmSocket::RESULT_OK) {
         return dmSSLSocket::INVALID_SOCKET_HANDLE;
     }
     dmSocket::Socket wire = dmSocket::INVALID_SOCKET_HANDLE;
@@ -94,18 +96,21 @@ dmSSLSocket::Socket Dial(Connection& connection, bool ipv4, Clock::time_point en
     }
     bool connected = false;
     if (dmSocket::SetBlocking(wire, false) == dmSocket::RESULT_OK && dmSocket::Connect(wire, address, 443) == dmSocket::RESULT_OK) {
-        while (!connected && !connection.stop && left() > 0) {
+        while (!connected && !connection.stop && left(connect_end) > 0) {
             dmSocket::Selector selector;
             dmSocket::SelectorSet(&selector, dmSocket::SELECTOR_KIND_WRITE, wire);
             const dmSocket::Result result = dmSocket::Select(&selector, 20 * 1000);
             if (result != dmSocket::RESULT_OK && result != dmSocket::RESULT_WOULDBLOCK && result != dmSocket::RESULT_INTR) {
                 break;
             }
+            if (result == dmSocket::RESULT_OK && dmSocket::SelectorIsSet(&selector, dmSocket::SELECTOR_KIND_EXCEPT, wire)) {
+                break; // refused
+            }
             connected = result == dmSocket::RESULT_OK;
         }
     }
     connected = connected && dmSocket::SetBlocking(wire, true) == dmSocket::RESULT_OK;
-    const int64_t rest = left();
+    const int64_t rest = left(end);
     {
         std::lock_guard<std::mutex> hold(connection.wire_lock);
         if (!connected || connection.stop || rest <= 0) { // stop is set before Interrupt looks here
@@ -228,9 +233,9 @@ void Work(void* context) {
     blazium::WebSocket web(connection.host, connection.path);
     const Clock::time_point end = Clock::now() + std::chrono::microseconds(kDialMicroseconds);
     bool reached = false;
-    dmSSLSocket::Socket socket = Dial(connection, true, end, reached);
+    dmSSLSocket::Socket socket = Dial(connection, true, end - std::chrono::microseconds(kDialMicroseconds / 2), end, reached);
     if (!reached) {
-        socket = Dial(connection, false, end, reached); // some phone networks have only IPv6
+        socket = Dial(connection, false, end, end, reached); // some phone networks have only IPv6
     }
     if (socket != dmSSLSocket::INVALID_SOCKET_HANDLE) {
         {
@@ -302,7 +307,6 @@ public:
         if (now_) {
             now_->stop = true;
             now_->cancel = 1;
-            Interrupt(*now_, false);
             old_.push_back(now_);
             now_.reset();
         }
@@ -312,6 +316,9 @@ public:
     // tears down the network services that they use. They get a second to say goodbye.
     void clean(bool last) {
         const Clock::time_point end = Clock::now() + std::chrono::seconds(1);
+        for (size_t i = 0; last && i < old_.size(); ++i) {
+            Interrupt(*old_[i], false); // a handshake has nobody to say goodbye to
+        }
         for (size_t i = 0; i < old_.size();) {
             if (!last && !old_[i]->done) {
                 ++i;
